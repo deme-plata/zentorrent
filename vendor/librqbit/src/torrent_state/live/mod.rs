@@ -922,6 +922,29 @@ impl TorrentStateLive {
             .last();
     }
 
+    /// ZenTorrent patch: dial every peer that is waiting out a failed connection again
+    /// now, its wait starting over. A VPN or network drop puts every peer of a download in
+    /// a growing wait; once the connection is back, ZenTorrent's network watchdog
+    /// (src/netwatch.rs) calls this so the download does not sit at 0 until those waits
+    /// run out. Only peers this side dials (not incoming-only ones). Returns how many.
+    pub fn retry_dead_peers(&self) -> usize {
+        let mut n = 0;
+        for mut p in self.peers.states.iter_mut() {
+            let peer = p.value_mut();
+            if !matches!(peer.get_state(), PeerState::Dead) || peer.outgoing_address != Some(peer.addr) {
+                continue;
+            }
+            let addr = peer.addr;
+            peer.stats.reset_backoff();
+            peer.set_state(PeerState::Queued, &self.peers);
+            if self.peer_queue_tx.send(addr).is_err() {
+                break;
+            }
+            n += 1;
+        }
+        n
+    }
+
     async fn task_send_pex_to_peer(
         self: Arc<Self>,
         this_peer_addr: SocketAddr,

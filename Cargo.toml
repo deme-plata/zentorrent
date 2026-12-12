@@ -39,6 +39,8 @@ snow = "0.9"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 zeroize = "1"
 tracing = "0.1"
+# Network watchdog: notice a VPN adapter going and coming back (already in the build via librqbit).
+network-interface = "2"
 
 # Flux MoE progress: the CPU gauge on Windows (GetSystemTimes).
 [target.'cfg(windows)'.dependencies]

@@ -46,6 +46,7 @@ mod listview;
 mod mcp;
 mod meta;
 mod moe;
+mod netwatch;
 mod pick;
 mod player;
 mod remove;
@@ -757,6 +758,10 @@ struct App {
     /// "Continue anyway" was pressed: downloads stop only at `diskguard::FLOOR_GB`
     /// (until there is room again, then the normal guard is back).
     space_anyway: bool,
+    /// Network watchdog (see netwatch.rs): restarts downloads a network or VPN drop left
+    /// standing still; and what it restarted last, for the note in Downloads.
+    net_guard: netwatch::Guard,
+    net_note: Option<(String, Instant)>,
     /// Kill switch on: the next try of the tunnel, and the one running.
     vpn_retry_at: Instant,
     vpn_retry: Option<tokio::task::JoinHandle<vpn::Vpn>>,
@@ -861,6 +866,8 @@ impl App {
             disk_free: None,
             space_paused: Vec::new(),
             space_anyway: false,
+            net_guard: netwatch::Guard::new(),
+            net_note: None,
             vpn_retry_at: Instant::now() + VPN_RETRY,
             vpn_retry: None,
             waiting: Vec::new(),
@@ -1120,6 +1127,17 @@ impl App {
                         None
                     };
                 }
+            }
+            let mut restart = auto_restart();
+            if ui
+                .checkbox(&mut restart, "Start downloads again by themselves after a network or VPN drop")
+                .on_hover_text(
+                    "When the connection comes back, or a download has had no data and no peers for 90 s, ZenTorrent \
+                     pauses and resumes it, the same as doing it by hand. Nothing is downloaded twice.",
+                )
+                .changed()
+            {
+                set_pref("auto_restart", serde_json::json!(restart));
             }
             let mut ask = ask_files();
             if ui
@@ -1686,6 +1704,29 @@ impl App {
             }
             diskguard::Step::Nothing => {}
         }
+    }
+
+    /// Every 5 s: the network watchdog (netwatch.rs). A download a network or VPN drop
+    /// left with no data and no peers is paused and resumed by itself, which is what
+    /// starts it again (the peers' long retry waits and the trackers start over).
+    fn guard_network(&mut self) {
+        if !self.net_guard.due() || !auto_restart() {
+            return;
+        }
+        let Some(sess) = self.session.clone() else { return };
+        let done = self.net_guard.check(self.rt.handle(), &sess, self.transfers.iter().map(|t| (t.name.as_str(), &t.handle)));
+        if done.is_empty() {
+            return;
+        }
+        let back = done.iter().any(|(_, w)| *w == netwatch::Why::NetworkBack);
+        let names: Vec<&str> = done.iter().map(|(n, _)| n.as_str()).collect();
+        let shown = if names.len() > 3 { format!("{} and {} more", names[..3].join(", "), names.len() - 3) } else { names.join(", ") };
+        let text = if back {
+            format!("↻ The network came back: ZenTorrent restarted {} download(s) that had stopped — {shown}", names.len())
+        } else {
+            format!("↻ No data and no peers for a while (a network or VPN drop?): ZenTorrent restarted {shown}")
+        };
+        self.net_note = Some((text, Instant::now()));
     }
 
     /// Once a second: fold upload counters into the ledger, count seed
@@ -2902,6 +2943,11 @@ fn ask_files() -> bool {
     pref("ask_files").and_then(|v| v.as_bool()).unwrap_or(true)
 }
 
+/// The network watchdog (netwatch.rs) is on unless turned off in Settings.
+fn auto_restart() -> bool {
+    pref("auto_restart").and_then(|v| v.as_bool()).unwrap_or(true)
+}
+
 /// One setting.
 fn pref(key: &str) -> Option<serde_json::Value> {
     prefs().get(key).cloned()
@@ -3270,6 +3316,7 @@ impl eframe::App for App {
 
         self.tick_ledger();
         self.guard_disk();
+        self.guard_network();
         self.retry_vpn(ctx);
         // Drawn before the central panels; as a modal it sits above all of them.
         self.details_ui(ctx);
@@ -3393,6 +3440,16 @@ impl eframe::App for App {
                     .small()
                     .color(orange),
                 );
+            }
+            // What the network watchdog did, for two minutes.
+            if let Some((text, at)) = self.net_note.as_ref().filter(|(_, at)| at.elapsed() < Duration::from_secs(120)) {
+                ui.label(egui::RichText::new(text).small().color(egui::Color32::from_rgb(120, 190, 255)))
+                    .on_hover_text(format!(
+                        "{} s ago. After a network or VPN drop, peers that failed wait longer and longer before they are tried again, \
+                         so a download can stay at 0 after the connection is back. Pausing and resuming starts it again; \
+                         ZenTorrent now does that by itself (Settings: turn it off there).",
+                        at.elapsed().as_secs()
+                    ));
             }
             if busy > 0 {
                 ui.horizontal(|ui| {

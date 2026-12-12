@@ -4,7 +4,8 @@
 use eframe::egui::{self, Color32, RichText};
 
 use super::audio::{Player, Repeat, BANDS, EQ_RANGE, PRESETS};
-use super::playlist::Track;
+use super::playlist::{Kind, Track};
+use super::subs;
 
 #[derive(Default)]
 pub struct PlayerUi {
@@ -115,6 +116,9 @@ pub fn bar(ui: &mut egui::Ui, p: &mut Player, pu: &mut PlayerUi, files: &Files) 
             if ui.selectable_label(pu.show_sound, "Sound").on_hover_text("Equalizer and sound settings").clicked() {
                 pu.show_sound = !pu.show_sound;
             }
+            if track.kind == Kind::Video {
+                tracks_menus(ui, p, &live.tracks, &complete);
+            }
             ui.spacing_mut().slider_width = 70.0;
             let mut v = p.sound.volume;
             let vr = ui.add(egui::Slider::new(&mut v, 0.0..=130.0).show_value(false)).on_hover_text(format!("Volume {v:.0} %"));
@@ -157,6 +161,65 @@ pub fn bar(ui: &mut egui::Ui, p: &mut Player, pu: &mut PlayerUi, files: &Files) 
         ui.colored_label(Color32::LIGHT_RED, e);
     }
     ui.add_space(4.0);
+}
+
+/// A video's Subtitles menu (inside the file, from files beside it, off) and, when it
+/// has more than one, its Audio menu (another language, a commentary).
+fn tracks_menus(ui: &mut egui::Ui, p: &mut Player, tracks: &[subs::MediaTrack], complete: &dyn Fn(usize) -> bool) {
+    let subs_list: Vec<&subs::MediaTrack> = tracks.iter().filter(|t| t.kind == "sub").collect();
+    let audio_list: Vec<&subs::MediaTrack> = tracks.iter().filter(|t| t.kind == "audio").collect();
+    let waiting = p.subs_waiting(complete);
+    if audio_list.len() > 1 {
+        let on = audio_list.iter().find(|t| t.selected).map(|t| subs::label(t)).unwrap_or_default();
+        let mut pick = None;
+        ui.menu_button("Audio", |ui| {
+            for t in &audio_list {
+                if ui.selectable_label(t.selected, subs::label(t)).clicked() {
+                    pick = Some(t.id);
+                    ui.close();
+                }
+            }
+        })
+        .response
+        .on_hover_text(format!("Sound track: {on}"));
+        if let Some(id) = pick {
+            p.choose_audio(id);
+        }
+    }
+    if subs_list.is_empty() && waiting.is_empty() {
+        ui.add_enabled(false, egui::Button::new("No subtitles"))
+            .on_disabled_hover_text("This video has no subtitles inside it, and none came with it in the torrent");
+        return;
+    }
+    let showing = subs_list.iter().find(|t| t.selected);
+    let text = match showing {
+        Some(t) => format!("Subtitles: {}", t.language().map(subs::lang_name).unwrap_or("on")),
+        None => "Subtitles: off".to_string(),
+    };
+    // None = nothing clicked; Some(None) = Off; Some(Some(t)) = that track.
+    let mut pick: Option<Option<subs::MediaTrack>> = None;
+    ui.menu_button(text, |ui| {
+        if ui.selectable_label(showing.is_none(), "Off").clicked() {
+            pick = Some(None);
+            ui.close();
+        }
+        for t in &subs_list {
+            if ui.selectable_label(t.selected, subs::label(t)).clicked() {
+                pick = Some(Some((*t).clone()));
+                ui.close();
+            }
+        }
+        for w in &waiting {
+            ui.label(RichText::new(format!("{w} — still downloading, appears here when it is in")).small().weak());
+        }
+        ui.separator();
+        ui.label(RichText::new("Your choice carries on to the next videos.\nIn the video window, J switches subtitles.").small().weak());
+    })
+    .response
+    .on_hover_text("Choose the subtitles: the ones inside the video, and any that came with it in the torrent");
+    if let Some(choice) = pick {
+        p.choose_subtitle(choice.as_ref());
+    }
 }
 
 /// The playlist panel: click to play, drag to reorder.

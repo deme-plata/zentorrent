@@ -95,6 +95,9 @@ pub struct Api {
     pub terminate_destroy: unsafe extern "C" fn(*mut Handle),
     pub set_option_string: unsafe extern "C" fn(*mut Handle, *const c_char, *const c_char) -> c_int,
     pub set_property_string: unsafe extern "C" fn(*mut Handle, *const c_char, *const c_char) -> c_int,
+    /// Returns a string mpv allocated (free it with `free`), or NULL.
+    pub get_property_string: unsafe extern "C" fn(*mut Handle, *const c_char) -> *mut c_char,
+    pub free: unsafe extern "C" fn(*mut c_void),
     pub command: unsafe extern "C" fn(*mut Handle, *mut *const c_char) -> c_int,
     pub observe_property: unsafe extern "C" fn(*mut Handle, u64, *const c_char, c_int) -> c_int,
     pub wait_event: unsafe extern "C" fn(*mut Handle, c_double) -> *mut Event,
@@ -179,6 +182,8 @@ fn bind(lib: libloading::Library) -> Result<Api, String> {
         terminate_destroy: sym!(b"mpv_terminate_destroy\0"),
         set_option_string: sym!(b"mpv_set_option_string\0"),
         set_property_string: sym!(b"mpv_set_property_string\0"),
+        get_property_string: sym!(b"mpv_get_property_string\0"),
+        free: sym!(b"mpv_free\0"),
         command: sym!(b"mpv_command\0"),
         observe_property: sym!(b"mpv_observe_property\0"),
         wait_event: sym!(b"mpv_wait_event\0"),
@@ -204,6 +209,19 @@ pub fn err_text(api: &Api, code: c_int) -> String {
     } else {
         unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
     }
+}
+
+/// A property's value as text (`track-list` comes as JSON), or None when mpv has none.
+/// Safe to call from any thread, the event thread included.
+pub fn get_string(api: &Api, h: *mut Handle, name: &str) -> Option<String> {
+    let n = cstr(name);
+    let p = unsafe { (api.get_property_string)(h, n.as_ptr()) };
+    if p.is_null() {
+        return None;
+    }
+    let s = unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned();
+    unsafe { (api.free)(p as *mut c_void) };
+    Some(s)
 }
 
 /// A Rust string as a C string (interior NULs cannot occur in what we pass, but never panic).

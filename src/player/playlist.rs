@@ -47,11 +47,13 @@ pub struct Track {
     pub archive: Option<(usize, usize)>,
     /// The archive's volume files (for download progress); empty otherwise.
     pub parts: Vec<usize>,
+    /// Subtitle files in the torrent that belong to this video (see `subs::subs_for`).
+    pub subs: Vec<super::subs::SubFile>,
 }
 
 impl Track {
     pub fn file(file: usize, path: &str, title: String, duration: Option<f64>, kind: Kind) -> Track {
-        Track { file, path: path.to_string(), title, duration, kind, archive: None, parts: Vec::new() }
+        Track { file, path: path.to_string(), title, duration, kind, archive: None, parts: Vec::new(), subs: Vec::new() }
     }
 }
 

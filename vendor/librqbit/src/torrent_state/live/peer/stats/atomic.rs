@@ -49,12 +49,16 @@ impl PeerCountersAtomic {
     }
 }
 
+// ZenTorrent patch: retry a failed peer sooner. Upstream waits 10 s, 1 min, 6 min, 36 min,
+// then an hour, so after a VPN or network drop of a minute or two every peer sat out half an
+// hour or more and downloads stayed at 0 until paused and resumed by hand (Viktor
+// 2026-12-12). Now 10 s doubling: 10 s, 20 s, 40 s, 80 s, 160 s, 320 s, then every 10 min.
 fn backoff() -> ExponentialBackoff {
     ExponentialBuilder::new()
         .with_min_delay(Duration::from_secs(10))
-        .with_factor(6.)
+        .with_factor(2.)
         .with_jitter()
-        .with_max_delay(Duration::from_secs(3600))
+        .with_max_delay(Duration::from_secs(600))
         .with_total_delay(Some(Duration::from_secs(86400)))
         .without_max_times()
         .build()

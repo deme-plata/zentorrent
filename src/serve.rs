@@ -204,6 +204,7 @@ pub fn run(rt: tokio::runtime::Runtime, folder: PathBuf, port: Option<u16>) -> R
 
     rt.spawn(feeds(host.clone()));
     rt.spawn(status(host.clone()));
+    rt.spawn(watchdog(host.clone()));
     rt.block_on(async {
         let _ = tokio::signal::ctrl_c().await;
     });
@@ -254,6 +255,29 @@ async fn feeds(host: Arc<Headless>) {
             eprintln!("could not save the RSS history: {e:#}");
         }
         tokio::time::sleep(Duration::from_secs(store.refresh_minutes.max(1) * 60)).await;
+    }
+}
+
+/// Every few seconds: restart downloads a network or VPN drop left with no data and no
+/// peers (see netwatch.rs), unless that is turned off in the app's Settings.
+async fn watchdog(host: Arc<Headless>) {
+    let mut guard = crate::netwatch::Guard::new();
+    loop {
+        tokio::time::sleep(crate::netwatch::EVERY).await;
+        if !guard.due() || !crate::auto_restart() {
+            continue;
+        }
+        let done = {
+            let ts = host.transfers.lock().unwrap();
+            guard.check(&host.rt, &host.session, ts.iter().map(|t| (t.name.as_str(), &t.handle)))
+        };
+        for (name, why) in done {
+            let why = match why {
+                crate::netwatch::Why::NetworkBack => "the network came back",
+                crate::netwatch::Why::Stalled => "no data and no peers for 90 s",
+            };
+            println!("restarted {name}: {why}");
+        }
     }
 }
 

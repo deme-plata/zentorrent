@@ -8,6 +8,7 @@
 //! * `audio`    — the engine: queue, gapless playback, sound settings
 //! * `loudness` — how loud a track is (EBU R128), for music without ReplayGain tags
 //! * `warm`     — the sound filters keep their memory across a track change
+//! * `subs`     — subtitles and audio tracks: inside the file, beside it, remembered
 //! * `ui`       — the now-playing bar, the playlist panel and the Sound window
 
 pub mod archive;
@@ -18,6 +19,7 @@ pub mod ffi;
 pub mod loudness;
 pub mod playlist;
 pub mod stream;
+pub mod subs;
 pub mod ui;
 pub mod vis;
 pub mod warm;
@@ -93,6 +95,10 @@ pub async fn load_tracks(handle: Arc<ManagedTorrent>, reg: &'static stream::Regi
     }
     let list: Vec<(String, usize)> = files.iter().map(|(p, i, _)| (p.clone(), *i)).collect();
     let mut tracks = playlist::build(&list, &m3us);
+    // Subtitle files that came with each video (Film.en.srt, Subs/2_English.srt …).
+    for t in tracks.iter_mut().filter(|t| t.kind == playlist::Kind::Video) {
+        t.subs = subs::subs_for(&t.path, &list);
+    }
 
     // Films and episodes packed in archives (scene RAR sets, ZIP, TAR, .001 splits).
     let hash = handle.info_hash().as_string();
@@ -129,6 +135,7 @@ pub async fn load_tracks(handle: Arc<ManagedTorrent>, reg: &'static stream::Regi
                 kind,
                 archive: Some((first.file, n)),
                 parts: parts.clone(),
+                subs: Vec::new(),
             });
         }
         reg.archives.lock().unwrap().insert((hash.clone(), first.file), Arc::new(a));

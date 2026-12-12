@@ -1,7 +1,7 @@
 # Vendored librqbit 9.0.1
 
 An unmodified copy of librqbit 9.0.1 from crates.io (MIT OR Apache-2.0, see its LICENSE files),
-plus TWO changes. First, in `librqbit/src/torrent_state/live/mod.rs`:
+plus the six changes described below. First, in `librqbit/src/torrent_state/live/mod.rs`:
 
 ```rust
 pub fn ratelimits(&self) -> &Limits { &self.ratelimits }
@@ -45,3 +45,20 @@ has finished, so adds at the same moment all got the same id and `add_torrent_in
 first torrent (AlreadyManaged) for the others: dropping three .torrent files on the window added one,
 the other two vanished without an error (traced 2026-10-18: three adds, all `Ok(id 11)`, same
 torrent). Search "ZenTorrent patch".
+
+Fifth (2026-12-12), in `librqbit/src/torrent_state/live/peer/stats/atomic.rs` (`fn backoff`): a
+peer whose connection failed is retried sooner. Upstream waits 10 s, then ×6 each time (1 min,
+6 min, 36 min) up to an hour; a VPN or network drop of a minute or two therefore left every
+peer of a download waiting half an hour or more, and the download stayed at 0 after the
+connection was back until it was paused and resumed by hand (Viktor's report). Now ×2 up to
+10 minutes (10 s, 20 s, 40 s, 80 s, 160 s, 320 s, 600 s …); the one-day limit after which a
+peer is dropped is unchanged. ZenTorrent's own `src/netwatch.rs` additionally restarts a
+download a drop left still. Search "ZenTorrent patch".
+
+Sixth (2026-12-12), in `librqbit/src/torrent_state/live/mod.rs`: `TorrentStateLive::retry_dead_peers()`
+puts every peer that waits out a failed connection (state Dead, dialled by us) back in the queue
+at once, its wait starting over. The twin of upstream's `reconnect_all_not_needed_peers`. The
+network watchdog calls it every 30 s while a download that was getting data has none and no
+connected peer, so after a VPN drop it starts again within about half a minute of the
+connection coming back, without asking the trackers (that is what its slower full restart
+does). Search "ZenTorrent patch".

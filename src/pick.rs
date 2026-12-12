@@ -55,8 +55,9 @@ pub fn show(ctx: &egui::Context, p: &mut Pick, ask: &mut bool, waiting: usize) -
             if ui.button("None").clicked() {
                 p.on.iter_mut().for_each(|b| *b = false);
             }
-            let media: Vec<bool> = p.listed.files.iter().map(|f| kind_of(&f.1).is_some()).collect();
-            if media.iter().any(|&m| m) && media.iter().any(|&m| !m) && ui.button("Only video & music").on_hover_text("Leaves out .nfo and .txt files, pictures and other files that are not video or music").clicked() {
+            // Subtitle files stay with the film: the player shows them (player/subs.rs).
+            let media: Vec<bool> = p.listed.files.iter().map(|f| kind_of(&f.1).is_some() || crate::player::subs::is_sub(&f.1)).collect();
+            if media.iter().any(|&m| m) && media.iter().any(|&m| !m) && ui.button("Only video, music & subtitles").on_hover_text("Leaves out .nfo and .txt files, pictures and other files that are not video, music or subtitles").clicked() {
                 p.on = media;
             }
         });

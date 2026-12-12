@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use super::ffi::{self, Api, Handle};
 use super::playlist::Track;
+use super::subs::{self, MediaTrack, SubPref};
 use super::stream::{self, Registry};
 
 // ── sound settings ──────────────────────────────────────────────────────────
@@ -58,6 +59,9 @@ pub struct Sound {
     pub width: f32,
     /// 0.5–2.0, pitch stays the same.
     pub speed: f64,
+    /// Not sound, but this is the player's one settings file: the subtitle choice
+    /// carried to the next video (Off, or a language).
+    pub subs: SubPref,
 }
 
 impl Default for Sound {
@@ -73,6 +77,7 @@ impl Default for Sound {
             crossfeed: false,
             width: 1.0,
             speed: 1.0,
+            subs: SubPref::Auto,
         }
     }
 }
@@ -270,6 +275,12 @@ pub struct Live {
     pub close: bool,
     /// mpv shut itself down (a quit that got past the bindings): the handle must go.
     pub gone: bool,
+    /// The playing file's streams: video, audio, subtitles (mpv's `track-list`).
+    pub tracks: Vec<MediaTrack>,
+    /// Counts files that finished loading, and the `path` of the last one: the player
+    /// knows from these that the video it queued is the one now loaded.
+    pub loaded: u64,
+    pub loaded_path: String,
 }
 
 impl Live {
@@ -295,6 +306,9 @@ const P_POS: u64 = 5;
 const P_IDLE: u64 = 6;
 const P_ARTIST: u64 = 7;
 const P_FULLSCREEN: u64 = 8;
+const P_TRACKS: u64 = 9;
+const P_SID: u64 = 10;
+const P_AID: u64 = 11;
 
 struct Mpv {
     api: &'static Api,
@@ -371,6 +385,9 @@ impl Mpv {
             (P_IDLE, "idle-active", ffi::FORMAT_FLAG),
             (P_ARTIST, "metadata/by-key/artist", ffi::FORMAT_STRING),
             (P_FULLSCREEN, "fullscreen", ffi::FORMAT_FLAG),
+            (P_TRACKS, "track-list", ffi::FORMAT_STRING),
+            (P_SID, "sid", ffi::FORMAT_STRING),
+            (P_AID, "aid", ffi::FORMAT_STRING),
         ] {
             let n = ffi::cstr(name);
             unsafe { (api.observe_property)(h, id, n.as_ptr(), fmt) };
@@ -400,7 +417,17 @@ impl Mpv {
                 if ev.event_id == ffi::EVENT_NONE {
                     continue;
                 }
+                // Asked of mpv before the lock is taken (mpv may take a moment): the file
+                // that just loaded, and its streams; a changed subtitle or audio choice
+                // (also mpv's own J key in the video window) changes which is `selected`.
+                let switched = ev.event_id == ffi::EVENT_PROPERTY_CHANGE && matches!(ev.reply_userdata, P_SID | P_AID);
+                let loaded = ev.event_id == ffi::EVENT_FILE_LOADED;
+                let fresh_tracks = (loaded || switched).then(|| ffi::get_string(api, h, "track-list")).flatten();
+                let loaded_path = loaded.then(|| ffi::get_string(api, h, "path").unwrap_or_default());
                 let mut l = live.lock().unwrap();
+                if let Some(j) = fresh_tracks {
+                    l.tracks = subs::parse_track_list(&j);
+                }
                 match ev.event_id {
                     ffi::EVENT_PROPERTY_CHANGE if !ev.data.is_null() => {
                         let p = unsafe { &*(ev.data as *const ffi::EventProperty) };
@@ -412,6 +439,14 @@ impl Mpv {
                             P_IDLE => l.idle = !none && unsafe { *(p.data as *const i32) } != 0,
                             P_FULLSCREEN => l.fullscreen = !none && unsafe { *(p.data as *const i32) } != 0,
                             P_POS => l.mpv_pos = if none { None } else { Some(unsafe { *(p.data as *const i64) }) },
+                            P_TRACKS => {
+                                if none {
+                                    l.tracks.clear();
+                                } else {
+                                    let j = unsafe { CStr::from_ptr(*(p.data as *const *const c_char)) }.to_string_lossy();
+                                    l.tracks = subs::parse_track_list(&j);
+                                }
+                            }
                             P_TITLE | P_ARTIST => {
                                 let s = if none { String::new() } else { unsafe { CStr::from_ptr(*(p.data as *const *const c_char)) }.to_string_lossy().into_owned() };
                                 if ev.reply_userdata == P_TITLE { l.title = super::warm::tidy_title(&s).to_string() } else { l.artist = s }
@@ -425,7 +460,11 @@ impl Mpv {
                             l.error = Some(format!("could not play this track: {}", ffi::err_text(api, e.error)));
                         }
                     }
-                    ffi::EVENT_FILE_LOADED => l.error = None,
+                    ffi::EVENT_FILE_LOADED => {
+                        l.error = None;
+                        l.loaded += 1;
+                        l.loaded_path = loaded_path.unwrap_or_default();
+                    }
                     ffi::EVENT_CLIENT_MESSAGE if !ev.data.is_null() => {
                         let cm = unsafe { &*(ev.data as *const ffi::EventClientMessage) };
                         if cm.num_args > 0 && !cm.args.is_null() {
@@ -537,6 +576,15 @@ pub struct Player {
     pub sound: Sound,
     /// Order positions in mpv's playlist, in mpv's order (current, next).
     in_mpv: Vec<usize>,
+    /// What each of those entries was loaded from (in step with `in_mpv`): mpv's `path`
+    /// for it once loaded.
+    srcs: Vec<String>,
+    /// Subtitles for the video now playing: which load it is (`Live::loaded`, play-order
+    /// position), the subtitle files already handed to mpv, and whether the remembered
+    /// choice has been applied to it.
+    subs_for: (u64, usize),
+    subs_added: Vec<usize>,
+    subs_chosen: bool,
     /// The lead-in each of those entries was queued with (see `warm`; 0 = none).
     leads: Vec<f64>,
     /// A lead-in entry failed to play once: none are made any more this run.
@@ -576,6 +624,10 @@ impl Player {
             loud: super::loudness::Loudness::new(!cfg!(test), repaint.clone()),
             loud_seen: 0,
             in_mpv: Vec::new(),
+            srcs: Vec::new(),
+            subs_for: (0, usize::MAX),
+            subs_added: Vec::new(),
+            subs_chosen: false,
             leads: Vec::new(),
             warm_off: false,
             lead_dir: {
@@ -692,23 +744,27 @@ impl Player {
         let src = self.source(&t, complete(t.file));
         let gain = self.gain(&t, complete(t.file));
         let warm = self.warm(cur, &t, complete);
+        let opts = self.file_opts(&t, gain);
         let Some(m) = self.mpv.as_ref() else { return };
         let mut lead = None;
+        let mut from = src.clone();
         if let Some(e) = warm {
-            let opts = match &gain {
+            let opts = match &opts {
                 Some(g) => format!("{},{g}", e.opts),
                 None => e.opts.clone(),
             };
             // Without its options this entry would play the lead-in out loud: all or nothing.
             if m.load_with(&e.url, "append", &opts).is_ok() {
                 lead = Some(e.lead);
+                from = e.url.clone();
             }
         }
-        if lead.is_none() && m.load(&src, "append", gain.as_deref()).is_ok() {
+        if lead.is_none() && m.load(&src, "append", opts.as_deref()).is_ok() {
             lead = Some(0.0);
         }
         if let Some(lead) = lead {
             self.in_mpv.push(n);
+            self.srcs.push(from);
             self.leads.push(lead);
             self.share_leads();
         }
@@ -720,9 +776,10 @@ impl Player {
         let track = self.queue.tracks[ti].clone();
         let src = self.source(&track, complete(track.file));
         let gain = self.gain(&track, complete(track.file));
+        let opts = self.file_opts(&track, gain);
         let result = (|| -> Result<(), String> {
             let m = self.mpv()?;
-            m.load(&src, "replace", gain.as_deref())
+            m.load(&src, "replace", opts.as_deref())
         })();
         match result {
             Ok(()) => {
@@ -732,6 +789,7 @@ impl Player {
                 self.resumed = None;
                 self.resume = self.marks.get(&super::bookmark::key(&self.queue.hash, &track.path)).map(|at| (pos, at));
                 self.in_mpv = vec![pos];
+                self.srcs = vec![src.clone()];
                 self.leads = vec![0.0];
                 if let Ok(mut l) = self.live.lock() {
                     l.mpv_pos = Some(0);
@@ -751,8 +809,14 @@ impl Player {
         }
     }
 
-    /// Called every frame: follow mpv to the next track, queue the one after.
+    /// Called every frame: follow mpv to the next track, queue the one after, and give
+    /// a video that just loaded its subtitles.
     pub fn tick(&mut self, complete: &dyn Fn(usize) -> bool) {
+        self.tick_queue(complete);
+        self.tick_subs(complete);
+    }
+
+    fn tick_queue(&mut self, complete: &dyn Fn(usize) -> bool) {
         // The video window was closed (✕, Q, Esc — already stopped by the event
         // thread), or mpv quit by itself: the queue ends here too.
         let (close, gone) = {
@@ -767,7 +831,8 @@ impl Player {
             self.marks.save();
             self.queue.pos = None;
             self.in_mpv.clear();
-        self.leads.clear();
+            self.srcs.clear();
+            self.leads.clear();
             return;
         }
         // A track queued with a lead-in (see `warm`) could not be played: play it the plain
@@ -810,6 +875,7 @@ impl Player {
         // First what the event thread reads (which entry plays, and its lead-in), then
         // mpv's own list: there is no moment where the two disagree.
         self.in_mpv = vec![now];
+        self.srcs = vec![self.srcs.get(p).cloned().unwrap_or_default()];
         self.leads = vec![lead];
         {
             let mut l = self.live.lock().unwrap();
@@ -904,6 +970,7 @@ impl Player {
         }
         self.queue.pos = None;
         self.in_mpv.clear();
+        self.srcs.clear();
         self.leads.clear();
     }
 
@@ -929,12 +996,118 @@ impl Player {
         self.error = r.into_iter().find_map(Result::err).map(|e| format!("sound settings: {e}"));
     }
 
+    /// The per-file options a track is loaded with: its measured gain (music), and for a
+    /// torrent's video `sub-auto=no`: ZenTorrent hands mpv the subtitle files that came
+    /// with it itself (named, and only once on disk), so mpv's own search beside the file
+    /// would list each of them twice.
+    fn file_opts(&self, track: &Track, gain: Option<String>) -> Option<String> {
+        let own_subs = (track.kind == super::playlist::Kind::Video && !self.queue.hash.is_empty()).then(|| "sub-auto=no".to_string());
+        match (gain, own_subs) {
+            (Some(g), Some(s)) => Some(format!("{g},{s}")),
+            (g, s) => g.or(s),
+        }
+    }
+
+    /// mpv's streams right now, read fresh (after a change ZenTorrent made itself).
+    fn refresh_tracks(&self) -> Vec<MediaTrack> {
+        let Some(m) = self.mpv.as_ref() else { return Vec::new() };
+        let t = ffi::get_string(m.api, m.h, "track-list").map(|j| subs::parse_track_list(&j)).unwrap_or_default();
+        let mut l = self.live.lock().unwrap();
+        l.tracks = t.clone();
+        l.version += 1;
+        t
+    }
+
+    /// Every frame, for the video now playing (once mpv has loaded it): hand mpv the
+    /// subtitle files that came with it as each is complete on disk, and show the
+    /// remembered subtitle choice. A file still arriving waits: mpv reads it at once and
+    /// would hold the window still until peers sent it.
+    fn tick_subs(&mut self, complete: &dyn Fn(usize) -> bool) {
+        let Some(pos) = self.queue.pos else { return };
+        let Some(track) = self.queue.order.get(pos).and_then(|&i| self.queue.tracks.get(i)) else { return };
+        if track.kind != super::playlist::Kind::Video {
+            return;
+        }
+        let Some(at) = self.in_mpv.iter().position(|&x| x == pos) else { return };
+        let Some(src) = self.srcs.get(at) else { return };
+        let (loaded, here) = {
+            let l = self.live.lock().unwrap();
+            (l.loaded, l.loaded > 0 && l.loaded_path == *src)
+        };
+        if !here {
+            return; // still loading
+        }
+        if self.subs_for != (loaded, pos) {
+            self.subs_for = (loaded, pos);
+            self.subs_added.clear();
+            self.subs_chosen = false;
+        }
+        let files = track.subs.clone();
+        let Some(m) = self.mpv.as_ref() else { return };
+        let mut added = false;
+        if !self.queue.hash.is_empty() {
+            for s in files {
+                if self.subs_added.contains(&s.file) || !s.needs.iter().all(|&f| complete(f)) {
+                    continue;
+                }
+                let path = self.queue.folder.join(&s.path).to_string_lossy().into_owned();
+                let mut args = vec!["sub-add", path.as_str(), "auto", s.title.as_str()];
+                if let Some(code) = s.lang {
+                    args.push(code);
+                }
+                // Tried once, whatever mpv answers: a broken file is not retried every frame.
+                self.subs_added.push(s.file);
+                added |= m.cmd(&args).is_ok();
+            }
+        }
+        if !self.subs_chosen || added {
+            self.subs_chosen = true;
+            let tracks = self.refresh_tracks();
+            if let (Some(sid), Some(m)) = (subs::choose_sub(&tracks, &self.sound.subs), self.mpv.as_ref()) {
+                if m.set("sid", &sid).is_ok() {
+                    self.refresh_tracks();
+                }
+            }
+        }
+    }
+
+    /// Show this subtitle (None: subtitles off), and carry the choice to the next videos.
+    pub fn choose_subtitle(&mut self, t: Option<&MediaTrack>) {
+        let sid = t.map(|t| t.id.to_string()).unwrap_or_else(|| "no".into());
+        if let Some(m) = &self.mpv {
+            if let Err(e) = m.set("sid", &sid) {
+                self.error = Some(format!("subtitles: {e}"));
+            }
+        }
+        self.sound.subs = subs::pref_after_choosing(t);
+        self.sound.save();
+        self.refresh_tracks();
+    }
+
+    /// Hear this audio track (another language, a commentary).
+    pub fn choose_audio(&mut self, id: i64) {
+        if let Some(m) = &self.mpv {
+            if let Err(e) = m.set("aid", &id.to_string()) {
+                self.error = Some(format!("audio track: {e}"));
+            }
+        }
+        self.refresh_tracks();
+    }
+
+    /// The playing video's subtitle files that are still downloading: each is added by
+    /// itself once it is all here.
+    pub fn subs_waiting(&self, complete: &dyn Fn(usize) -> bool) -> Vec<String> {
+        let Some(t) = self.queue.current() else { return Vec::new() };
+        t.subs.iter().filter(|s| !self.subs_added.contains(&s.file) && !s.needs.iter().all(|&f| complete(f))).map(|s| s.title.clone()).collect()
+    }
+
     /// Re-queue the track after the playing one (after shuffle/repeat/reorder changes).
     pub fn requeue(&mut self, complete: &dyn Fn(usize) -> bool) {
         let (Some(cur), Some(m)) = (self.queue.pos, self.mpv.as_ref()) else { return };
         let at = self.live.lock().unwrap().mpv_pos.unwrap_or(0) as usize;
         let lead = self.leads.get(at).copied().unwrap_or(0.0);
         self.in_mpv = vec![cur];
+        self.srcs = vec![self.srcs.get(at).cloned().unwrap_or_default()];
         self.leads = vec![lead];
         {
             let mut l = self.live.lock().unwrap();
@@ -1573,6 +1746,112 @@ mod tests {
             assert!(peak <= 0.975, "{name}: peak {peak} is over the limiter's ceiling");
             assert!(peak >= 0.5, "{name}: peak {peak} — the sound went missing");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Waits (ticking the player like the window does) until `ok` holds for mpv's tracks.
+    fn wait_tracks(p: &mut Player, what: &str, ok: impl Fn(&[MediaTrack]) -> bool) -> Vec<MediaTrack> {
+        let t0 = std::time::Instant::now();
+        loop {
+            p.tick(&|_| true);
+            let t = p.live.lock().unwrap().tracks.clone();
+            if ok(&t) {
+                return t;
+            }
+            assert!(t0.elapsed() < std::time::Duration::from_secs(20), "{what}: {t:#?}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// Subtitles in the real player. An MKV with two sound tracks and two subtitle tracks
+    /// inside (English marked default, Danish), plus two subtitle files that came with it
+    /// in the torrent (`Film.da.srt` beside it, `Subs/2_Swedish.srt`). mpv's own track list
+    /// is read (it is JSON) and named; each file beside it is added exactly once (mpv's own
+    /// search beside the file stays off); the remembered language (Danish) is shown, the
+    /// film's own track before the file; the menu choices switch and are remembered.
+    /// Run with ZENTORRENT_DATA_DIR pointing at a scratch folder: the choices are saved.
+    #[test]
+    fn subtitles_inside_and_beside_a_video_in_the_real_player() {
+        let Some(dir) = scratch("subs") else { return };
+        let film = dir.join("Film");
+        std::fs::create_dir_all(film.join("Subs")).unwrap();
+        let srt = |text: &str| format!("1\n00:00:00,000 --> 00:00:40,000\n{text}\n\n");
+        std::fs::write(dir.join("en.srt"), srt("Hello")).unwrap();
+        std::fs::write(dir.join("da.srt"), srt("Hej")).unwrap();
+        std::fs::write(film.join("Film.da.srt"), srt("Hej fra en fil")).unwrap();
+        std::fs::write(film.join("Subs/2_Swedish.srt"), srt("Hej från en fil")).unwrap();
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=10:duration=40"])
+            .args(["-f", "lavfi", "-i", "sine=f=440:d=40", "-f", "lavfi", "-i", "sine=f=660:d=40"])
+            .arg("-i")
+            .arg(dir.join("en.srt"))
+            .arg("-i")
+            .arg(dir.join("da.srt"))
+            .args(["-map", "0", "-map", "1", "-map", "2", "-map", "3", "-map", "4"])
+            .args(["-c:v", "mpeg4", "-c:a", "flac", "-c:s", "srt"])
+            .args(["-metadata:s:a:0", "language=jpn", "-metadata:s:a:1", "language=eng"])
+            .args(["-metadata:s:s:0", "language=eng", "-metadata:s:s:1", "language=dan"])
+            .args(["-disposition:s:0", "default", "-disposition:s:1", "0"])
+            .arg(film.join("Film.mkv"))
+            .status();
+        if !made.is_ok_and(|s| s.success()) {
+            eprintln!("ffmpeg could not make the test film: not tested here");
+            return;
+        }
+        let files: Vec<(String, usize)> =
+            ["Film/Film.mkv", "Film/Film.da.srt", "Film/Subs/2_Swedish.srt"].iter().enumerate().map(|(i, p)| (p.to_string(), i)).collect();
+        let mut track = Track::file(0, "Film/Film.mkv", "Film".into(), None, Kind::Video);
+        track.subs = subs::subs_for(&track.path, &files);
+        assert_eq!(track.subs.len(), 2, "{:?}", track.subs);
+
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let mut p = Player::new(rt.handle().clone(), Arc::new(|| {}));
+        p.sound = Sound { measure: false, subs: SubPref::Lang("dan".into()), ..Default::default() };
+        {
+            let m = p.mpv().expect("the player starts");
+            m.set("ao", "null").unwrap();
+            m.set("vo", "null").unwrap();
+        }
+        let queue = Queue { hash: "test".into(), folder: dir.clone(), tracks: vec![track], order: vec![0], ..Default::default() };
+        p.start(queue, 0, &|_| true);
+
+        let t = wait_tracks(&mut p, "loaded, both files added, Danish showing", |t| {
+            t.iter().filter(|x| x.kind == "sub" && x.external).count() >= 2 && t.iter().any(|x| x.kind == "sub" && x.selected && x.language() == Some("dan"))
+        });
+        // Give a second copy (mpv's own search beside the file) time to show up if it were on.
+        for _ in 0..50 {
+            p.tick(&|_| true);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let t2 = p.live.lock().unwrap().tracks.clone();
+        assert_eq!(t2.len(), t.len(), "no track appeared later: {t2:#?}");
+        let subs_now: Vec<&MediaTrack> = t.iter().filter(|x| x.kind == "sub").collect();
+        assert_eq!(subs_now.len(), 4, "two inside + two beside, none twice: {t:#?}");
+        assert_eq!(t.iter().filter(|x| x.kind == "audio").count(), 2, "{t:#?}");
+        let showing = subs_now.iter().find(|x| x.selected).unwrap();
+        assert!(!showing.external, "the film's own Danish track goes before the file's: {t:#?}");
+        let names: Vec<String> = subs_now.iter().map(|x| subs::label(x)).collect();
+        assert!(names.contains(&"Swedish — SRT · from a file".to_string()), "{names:?}");
+        assert!(names.contains(&"English — SRT".to_string()), "{names:?}");
+        assert!(p.subs_waiting(&|_| true).is_empty());
+
+        // Off: nothing showing, remembered.
+        p.choose_subtitle(None);
+        wait_tracks(&mut p, "subtitles off", |t| !t.iter().any(|x| x.kind == "sub" && x.selected));
+        assert_eq!(p.sound.subs, SubPref::Off);
+
+        // The Swedish file: showing, remembered as Swedish.
+        let swe = subs_now.iter().find(|x| x.language() == Some("swe")).map(|x| (*x).clone()).unwrap();
+        p.choose_subtitle(Some(&swe));
+        wait_tracks(&mut p, "Swedish showing", |t| t.iter().any(|x| x.kind == "sub" && x.selected && x.language() == Some("swe")));
+        assert_eq!(p.sound.subs, SubPref::Lang("swe".into()));
+
+        // The English sound track instead of the Japanese one.
+        let eng = t.iter().find(|x| x.kind == "audio" && x.language() == Some("eng")).unwrap().id;
+        p.choose_audio(eng);
+        wait_tracks(&mut p, "English sound", |t| t.iter().any(|x| x.kind == "audio" && x.selected && x.language() == Some("eng")));
+
+        p.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
