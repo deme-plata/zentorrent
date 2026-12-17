@@ -3,7 +3,7 @@
 
 use eframe::egui::{self, Color32, RichText};
 
-use super::audio::{Player, Repeat, BANDS, EQ_RANGE, PRESETS};
+use super::audio::{Player, Repeat, PRESETS};
 use super::playlist::{Kind, Track};
 use super::subs;
 
@@ -59,7 +59,17 @@ pub fn bar(ui: &mut egui::Ui, p: &mut Player, pu: &mut PlayerUi, files: &Files) 
             p.prev(&complete);
         }
         let play = if live.paused || live.idle { "▶" } else { "⏸" };
-        if ui.add(egui::Button::new(RichText::new(play).size(18.0))).on_hover_text("Play / pause").clicked() {
+        // The bar's one main action: on Graphite a round button in the accent colour.
+        let play = if crate::skin::is_graphite() {
+            egui::Button::new(RichText::new(play).size(17.0).color(crate::skin::on_accent()))
+                .fill(crate::skin::accent())
+                .stroke(egui::Stroke::NONE)
+                .corner_radius(15)
+                .min_size(egui::vec2(30.0, 30.0))
+        } else {
+            egui::Button::new(RichText::new(play).size(18.0))
+        };
+        if ui.add(play).on_hover_text("Play / pause").clicked() {
             if live.idle {
                 if let Some(pos) = p.queue.pos {
                     p.jump(pos, &complete);
@@ -110,7 +120,7 @@ pub fn bar(ui: &mut egui::Ui, p: &mut Player, pu: &mut PlayerUi, files: &Files) 
             if ui.selectable_label(pu.show_playlist, "Playlist").clicked() {
                 pu.show_playlist = !pu.show_playlist;
             }
-            if ui.selectable_label(!pu.hide_vis, "Visualizer").on_hover_text("The music, drawn as a swarm").clicked() {
+            if ui.selectable_label(!pu.hide_vis, "Visualizer").on_hover_text("The music, drawn: spectrum, rings or swarm").clicked() {
                 pu.hide_vis = !pu.hide_vis;
             }
             if ui.selectable_label(pu.show_sound, "Sound").on_hover_text("Equalizer and sound settings").clicked() {
@@ -121,7 +131,13 @@ pub fn bar(ui: &mut egui::Ui, p: &mut Player, pu: &mut PlayerUi, files: &Files) 
             }
             ui.spacing_mut().slider_width = 70.0;
             let mut v = p.sound.volume;
-            let vr = ui.add(egui::Slider::new(&mut v, 0.0..=130.0).show_value(false)).on_hover_text(format!("Volume {v:.0} %"));
+            let vr = ui
+                .scope(|ui| {
+                    crate::skin::bright_sliders(ui);
+                    ui.add(egui::Slider::new(&mut v, 0.0..=130.0).show_value(false))
+                })
+                .inner
+                .on_hover_text(format!("Volume {v:.0} %"));
             if vr.changed() {
                 p.sound.volume = v;
                 p.apply_sound();
@@ -146,7 +162,12 @@ pub fn bar(ui: &mut egui::Ui, p: &mut Player, pu: &mut PlayerUi, files: &Files) 
             let mut t = pu.seek_drag.unwrap_or(live.time).min(dur.max(0.0));
             ui.label(RichText::new(clock(dur)).monospace().small());
             ui.spacing_mut().slider_width = (ui.available_width() - 48.0).max(60.0);
-            let r = ui.add_enabled(dur > 0.0, egui::Slider::new(&mut t, 0.0..=dur.max(0.001)).show_value(false));
+            let r = ui
+                .scope(|ui| {
+                    crate::skin::bright_sliders(ui);
+                    ui.add_enabled(dur > 0.0, egui::Slider::new(&mut t, 0.0..=dur.max(0.001)).show_value(false))
+                })
+                .inner;
             if r.dragged() || r.changed() {
                 pu.seek_drag = Some(t);
             }
@@ -302,15 +323,23 @@ pub fn playlist(ui: &mut egui::Ui, p: &mut Player, files: &Files) {
     }
 }
 
-/// The Sound window: 10-band equalizer with presets, and the other sound settings.
-pub fn sound(ctx: &egui::Context, p: &mut Player, open: &mut bool, bands: Option<&[f32; super::vis::BANDS]>) {
+/// The Sound window: the 10-band equalizer as a picture to drag (the music behind it, as
+/// it will sound), its presets, and the other sound settings.
+pub fn sound(ctx: &egui::Context, p: &mut Player, open: &mut bool, levels: Option<&super::vis::Levels>, theme: super::vis::Theme) {
     let mut apply = false;
-    egui::Window::new("Sound").open(open).resizable(false).default_width(560.0).show(ctx, |ui| {
-        // What is playing, live, above the equalizer.
-        if let Some(b) = bands {
-            super::vis::spectrum(ui, b, 56.0);
-            ui.add_space(6.0);
+    egui::Window::new("Sound").open(open).resizable(false).default_width(580.0).show(ctx, |ui| {
+        let edit = super::vis::eq_graph(ui, &mut p.sound.eq, levels, theme, 236.0);
+        // The picture follows the mouse at once; the sound changes when the mouse lets go
+        // (re-building mpv's filter chain on every pixel of a drag would stutter).
+        let moved = egui::Id::new("zt-eq-moved");
+        if edit.changed {
+            p.sound.preset = "Custom".into();
+            ui.data_mut(|d| d.insert_temp(moved, true));
         }
+        if edit.commit && ui.data_mut(|d| d.remove_temp::<bool>(moved)).unwrap_or(false) {
+            apply = true;
+        }
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.label("Preset");
             egui::ComboBox::from_id_salt("zt-eq-preset").selected_text(p.sound.preset.clone()).show_ui(ui, |ui| {
@@ -328,25 +357,14 @@ pub fn sound(ctx: &egui::Context, p: &mut Player, open: &mut bool, bands: Option
                 apply = true;
             }
         });
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            for (i, hz) in BANDS.iter().enumerate() {
-                ui.vertical(|ui| {
-                    ui.set_width(44.0);
-                    let g = &mut p.sound.eq[i];
-                    ui.label(RichText::new(format!("{:+.0}", *g)).small().monospace());
-                    ui.spacing_mut().slider_width = 140.0;
-                    let r = ui.add(egui::Slider::new(g, -EQ_RANGE..=EQ_RANGE).vertical().show_value(false).step_by(0.5));
-                    // Re-building mpv's filter chain on every pixel of a drag would stutter: apply on release.
-                    if r.drag_stopped() || (r.changed() && !r.dragged()) {
-                        p.sound.preset = "Custom".into();
-                        apply = true;
-                    }
-                    let label = if *hz >= 1000 { format!("{}k", hz / 1000) } else { hz.to_string() };
-                    ui.label(RichText::new(label).small().weak());
-                });
-            }
-        });
+        ui.label(
+            RichText::new(
+                "Drag a point up or down, or drag across the bands to draw a curve; double-click a band to set it flat. \
+                 The bars are the music as it will sound, the thin line is how it was before the equalizer.",
+            )
+            .small()
+            .weak(),
+        );
         ui.separator();
         egui::Grid::new("zt-sound").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
             ui.label("Even out loudness");

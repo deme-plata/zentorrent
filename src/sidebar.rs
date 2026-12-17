@@ -574,6 +574,11 @@ fn row(
         p.rect_stroke(rect, 4.0, egui::Stroke::new(1.0, vis.selection.stroke.color), egui::StrokeKind::Inside);
     } else if selected {
         p.rect_filled(rect, 4.0, vis.selection.bg_fill);
+        if crate::skin::is_graphite() {
+            // quillon.xyz: one coral line marks "you are here".
+            let bar = egui::Rect::from_min_max(rect.left_top() + egui::vec2(0.0, 4.0), rect.left_bottom() + egui::vec2(2.5, -4.0));
+            p.rect_filled(bar, 1.5, crate::skin::accent());
+        }
     } else if resp.hovered() {
         p.rect_filled(rect, 4.0, vis.widgets.hovered.weak_bg_fill);
     }

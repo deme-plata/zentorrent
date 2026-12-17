@@ -12,6 +12,7 @@
 //! The window must open that way, so turning it on takes one restart; after that the slider
 //! works live. Saved in prefs as "look".
 
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::OnceLock;
 
 use eframe::egui::{self, Color32, Stroke};
@@ -60,8 +61,39 @@ const fn skin(id: &'static str, name: &'static str, panel: [u8; 3], well: [u8; 3
     Skin { id, name, panel, well, widget, hover, accent, text }
 }
 
-/// Midnight is egui's own dark look, ZenTorrent's look until now.
+/// The colours of the quillon.xyz look ("claw nuance", 2026-12-13): neutral graphite inks,
+/// faint grey hairlines between areas, one warm coral for "you are here" and the main
+/// action, sea green beside it, and the gold of the title.
+pub mod pal {
+    use eframe::egui::Color32;
+    /// The deepest: the page, wells, screens.
+    pub const INK0: Color32 = Color32::from_rgb(12, 12, 15);
+    /// A recessed band (the top bar, the sidebar).
+    pub const INK1: Color32 = Color32::from_rgb(17, 17, 20);
+    /// A surface.
+    pub const INK2: Color32 = Color32::from_rgb(23, 23, 26);
+    /// A raised surface.
+    pub const INK3: Color32 = Color32::from_rgb(31, 31, 35);
+    /// Hairlines: between areas, and under the mouse or on raised things.
+    pub const LINE: Color32 = Color32::from_rgba_unmultiplied_const(154, 154, 162, 41);
+    pub const LINE2: Color32 = Color32::from_rgba_unmultiplied_const(188, 188, 196, 61);
+    pub const CORAL: Color32 = Color32::from_rgb(245, 101, 74);
+    pub const SEA: Color32 = Color32::from_rgb(79, 200, 174);
+    pub const GOLD1: Color32 = Color32::from_rgb(255, 240, 201);
+    pub const GOLD2: Color32 = Color32::from_rgb(220, 187, 120);
+    pub const GOLD3: Color32 = Color32::from_rgb(143, 111, 58);
+    pub const TEXT: Color32 = Color32::from_rgb(246, 241, 231);
+    pub const SOFT: Color32 = Color32::from_rgb(194, 187, 174);
+    pub const MUTE: Color32 = Color32::from_rgb(150, 143, 131);
+}
+
+/// The look of a copy whose owner never chose one.
+pub const DEFAULT_SKIN: &str = "graphite";
+
+/// Graphite is the quillon.xyz look and the default since 0.10.30. Midnight is egui's own
+/// dark look, ZenTorrent's look until then.
 pub const SKINS: &[Skin] = &[
+    skin("graphite", "Graphite", [23, 23, 26], [12, 12, 15], [38, 38, 43], [50, 50, 56], [245, 101, 74], [226, 221, 210]),
     skin("midnight", "Midnight", [27, 27, 27], [10, 10, 10], [60, 60, 60], [70, 70, 70], [90, 170, 255], [180, 180, 180]),
     skin("nord", "Nord", [46, 52, 64], [36, 41, 51], [67, 76, 94], [76, 86, 106], [136, 192, 208], [216, 222, 233]),
     skin("dracula", "Dracula", [40, 42, 54], [30, 31, 41], [68, 71, 90], [98, 114, 164], [189, 147, 249], [248, 248, 242]),
@@ -94,9 +126,126 @@ impl Skin {
     }
 }
 
+/// Graphite: more than six colours make this look. Surfaces sit on a darker page, every
+/// button and box has a hairline round it, windows cast a deep soft shadow, and coral is
+/// kept for two things only: where you are, and what you are pressing.
+fn graphite(v: &mut egui::Visuals) {
+    use pal::*;
+    let rgb = Color32::from_rgb;
+    // The two hairlines as they look over a surface, made solid (strokes over see-through
+    // panels would otherwise change with what is behind the window).
+    let (hair, hair2) = (rgb(44, 44, 49), rgb(63, 63, 69));
+    v.panel_fill = INK2;
+    v.window_fill = rgb(27, 27, 31);
+    v.extreme_bg_color = INK0;
+    v.code_bg_color = INK1;
+    v.faint_bg_color = rgb(28, 28, 32);
+    v.window_stroke = Stroke::new(1.0, hair2);
+    v.window_corner_radius = egui::CornerRadius::same(10);
+    v.menu_corner_radius = egui::CornerRadius::same(8);
+    v.window_shadow = egui::Shadow { offset: [0, 14], blur: 36, spread: 0, color: Color32::from_black_alpha(150) };
+    v.popup_shadow = egui::Shadow { offset: [0, 8], blur: 22, spread: 0, color: Color32::from_black_alpha(130) };
+    v.hyperlink_color = SEA;
+    v.warn_fg_color = GOLD2;
+    v.error_fg_color = rgb(255, 122, 104);
+    // "You are here" is a soft warm tint (coral, a fifth of the way into the surface), not a
+    // block of colour: the page has many chosen things at once.
+    v.selection.bg_fill = rgb(72, 40, 37);
+    v.selection.stroke = Stroke::new(1.0, TEXT);
+    v.slider_trailing_fill = true;
+    let round = egui::CornerRadius::same(4); // more, and an empty checkbox looks like a round radio button
+    let w = &mut v.widgets;
+    w.noninteractive.bg_fill = INK2;
+    w.noninteractive.weak_bg_fill = INK2;
+    w.noninteractive.bg_stroke = Stroke::new(1.0, hair);
+    w.noninteractive.fg_stroke = Stroke::new(1.0, SOFT);
+    w.inactive.bg_fill = rgb(38, 38, 43);
+    w.inactive.weak_bg_fill = rgb(34, 34, 39);
+    w.inactive.bg_stroke = Stroke::new(1.0, hair2);
+    w.inactive.fg_stroke = Stroke::new(1.0, rgb(226, 221, 210));
+    w.hovered.bg_fill = rgb(50, 50, 56);
+    w.hovered.weak_bg_fill = rgb(46, 46, 52);
+    w.hovered.bg_stroke = Stroke::new(1.0, rgb(120, 120, 128));
+    w.hovered.fg_stroke = Stroke::new(1.5, TEXT);
+    w.active.bg_fill = rgb(124, 60, 49);
+    w.active.weak_bg_fill = rgb(124, 60, 49);
+    w.active.bg_stroke = Stroke::new(1.0, CORAL);
+    w.active.fg_stroke = Stroke::new(2.0, Color32::WHITE);
+    w.open.bg_fill = rgb(44, 44, 50);
+    w.open.weak_bg_fill = rgb(44, 44, 50);
+    w.open.bg_stroke = Stroke::new(1.0, hair2);
+    w.open.fg_stroke = Stroke::new(1.0, TEXT);
+    for x in [&mut w.noninteractive, &mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
+        x.corner_radius = round;
+    }
+}
+
+/// The accent of the look in use (as 0xRRGGBB) and whether that look is Graphite: a few
+/// widgets drawn by hand (the tabs, the play button, the title) ask for them.
+static ACCENT: AtomicU32 = AtomicU32::new(0x5A_AA_FF);
+static GRAPHITE: AtomicBool = AtomicBool::new(false);
+
+/// Put `look` on the window. Every look is a dark one, so egui is told to stay dark: it
+/// follows the system otherwise, and on a Windows PC in light mode it dropped the look for
+/// its own light colours one frame later (seen 2026-12-17: white boxes on dark panels).
+pub fn apply(ctx: &egui::Context, look: &Look) {
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.set_visuals_of(egui::Theme::Dark, visuals(look));
+    let [r, g, b] = SKINS.iter().find(|s| s.id == look.skin).map_or([90, 170, 255], |s| s.accent);
+    ACCENT.store(u32::from_be_bytes([0, r, g, b]), Ordering::Relaxed);
+    GRAPHITE.store(look.skin == "graphite", Ordering::Relaxed);
+}
+
+pub fn accent() -> Color32 {
+    let [_, r, g, b] = ACCENT.load(Ordering::Relaxed).to_be_bytes();
+    Color32::from_rgb(r, g, b)
+}
+
+/// Text that reads on top of the accent: dark on a bright accent, light on a dark one.
+pub fn on_accent() -> Color32 {
+    let a = accent();
+    if 0.299 * a.r() as f32 + 0.587 * a.g() as f32 + 0.114 * a.b() as f32 > 140.0 { pal::INK0 } else { Color32::WHITE }
+}
+
+pub fn is_graphite() -> bool {
+    GRAPHITE.load(Ordering::Relaxed)
+}
+
+/// The app's name in the top bar: gold on Graphite, as on quillon.xyz.
+pub fn title(text: &str) -> egui::RichText {
+    let t = egui::RichText::new(text).heading();
+    if is_graphite() { t.color(pal::GOLD2) } else { t }
+}
+
+/// The one main action of a screen: filled with the accent on Graphite.
+pub fn primary(text: &str) -> egui::Button<'static> {
+    if is_graphite() {
+        egui::Button::new(egui::RichText::new(text.to_string()).color(on_accent()).strong()).fill(accent()).stroke(Stroke::NONE)
+    } else {
+        egui::Button::new(text.to_string())
+    }
+}
+
+/// On Graphite, sliders in this `ui` fill their travelled part with a clear coral (the
+/// soft "chosen" tint would hardly show on a thin rail): the seek bar and the volume.
+pub fn bright_sliders(ui: &mut egui::Ui) {
+    if is_graphite() {
+        ui.visuals_mut().selection.bg_fill = Color32::from_rgb(168, 74, 57);
+    }
+}
+
+/// The frame of a bar along an edge (top bar, sidebar, player): on Graphite a recessed
+/// band, a shade darker than the surface beside it. As see-through as the panels are.
+pub fn band(ui: &egui::Ui) -> egui::Frame {
+    let frame = egui::Frame::side_top_panel(ui.style());
+    if is_graphite() { frame.fill(with_alpha(pal::INK1, ui.visuals().panel_fill.a())) } else { frame }
+}
+
 pub fn visuals(look: &Look) -> egui::Visuals {
     let mut v = egui::Visuals::dark();
-    if let Some(s) = SKINS.iter().find(|s| s.id == look.skin && s.id != "midnight") {
+    if look.skin == "graphite" {
+        graphite(&mut v);
+    } else if let Some(s) = SKINS.iter().find(|s| s.id == look.skin && s.id != "midnight") {
         v.panel_fill = c(s.panel);
         v.window_fill = c(s.panel);
         v.extreme_bg_color = c(s.well);
@@ -139,7 +288,7 @@ pub fn visuals(look: &Look) -> egui::Visuals {
 
 pub fn load() -> Look {
     let v = crate::pref("look").unwrap_or_default();
-    let skin = v["skin"].as_str().filter(|s| SKINS.iter().any(|k| k.id == *s)).unwrap_or("midnight");
+    let skin = v["skin"].as_str().filter(|s| SKINS.iter().any(|k| k.id == *s)).unwrap_or(DEFAULT_SKIN);
     Look { skin: skin.into(), transparency: v["transparency"].as_u64().unwrap_or(0).min(MAX_TRANSPARENCY as u64) as u8 }
 }
 
@@ -172,6 +321,37 @@ mod tests {
         assert_eq!(nord.hyperlink_color, Color32::from_rgb(136, 192, 208));
         let ids: std::collections::HashSet<_> = SKINS.iter().map(|s| s.id).collect();
         assert_eq!(ids.len(), SKINS.len(), "ids are unique");
+    }
+
+    /// Graphite carries the quillon.xyz stylesheet's own values (quillon-claw-nuance-v1.css).
+    #[test]
+    fn graphite_is_the_quillon_look_and_the_default() {
+        assert!(SKINS.iter().any(|s| s.id == DEFAULT_SKIN));
+        let g = visuals(&Look { skin: "graphite".into(), transparency: 0 });
+        assert_eq!(g.panel_fill, Color32::from_rgb(0x17, 0x17, 0x1a), "--qc-ink-2, a surface");
+        assert_eq!(g.extreme_bg_color, Color32::from_rgb(0x0c, 0x0c, 0x0f), "--qc-ink-0, the page");
+        assert_eq!(g.widgets.active.bg_stroke.color, Color32::from_rgb(0xf5, 0x65, 0x4a), "--qc-coral");
+        assert_eq!(g.hyperlink_color, Color32::from_rgb(0x4f, 0xc8, 0xae), "--qc-sea");
+        assert_ne!(g.widgets.inactive.bg_stroke, Stroke::NONE, "a hairline round every button");
+        // The hairline constant is the stylesheet's rgba(154,154,162,0.16).
+        assert_eq!(pal::LINE.to_srgba_unmultiplied()[3], 41);
+        // See-through still works on it.
+        let glass = visuals(&Look { skin: "graphite".into(), transparency: 40 });
+        assert_eq!(glass.panel_fill.to_srgba_unmultiplied()[3], if PANEL_GLASS { 153 } else { 255 });
+    }
+
+    /// A PC in light mode says so in its first frame: the look must survive it.
+    #[test]
+    fn a_light_mode_pc_keeps_the_look() {
+        let ctx = egui::Context::default();
+        let look = Look { skin: "graphite".into(), transparency: 0 };
+        apply(&ctx, &look);
+        let light = egui::RawInput { system_theme: Some(egui::Theme::Light), ..Default::default() };
+        let mut seen = None;
+        for _ in 0..2 {
+            let _ = ctx.run_ui(light.clone(), |ui| seen = Some(ui.visuals().clone()));
+        }
+        assert_eq!(seen.unwrap().extreme_bg_color, visuals(&look).extreme_bg_color);
     }
 
     #[test]

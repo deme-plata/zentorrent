@@ -786,7 +786,7 @@ impl App {
         open: Vec<String>,
     ) -> Self {
         let look = skin::load();
-        cc.egui_ctx.set_visuals(skin::visuals(&look));
+        skin::apply(&cc.egui_ctx, &look);
         let _ = DRAWING.set(drawing_with(cc));
 
         let vpn_settings = vpn::VpnSettings::load();
@@ -1179,10 +1179,10 @@ impl App {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
                 for s in skin::SKINS {
                     let (fill, accent) = s.swatch();
-                    let b = egui::Button::new(egui::RichText::new(s.name).color(accent).strong())
-                        .fill(fill)
-                        .selected(self.look.skin == s.id)
-                        .min_size(egui::vec2(104.0, 32.0));
+                    let mut b = egui::Button::new(egui::RichText::new(s.name).color(accent).strong()).fill(fill).min_size(egui::vec2(104.0, 32.0));
+                    if self.look.skin == s.id {
+                        b = b.stroke(egui::Stroke::new(2.0, accent));
+                    }
                     if ui.add(b).clicked() {
                         self.look.skin = s.id.to_string();
                     }
@@ -1194,7 +1194,7 @@ impl App {
             });
             if self.look != before {
                 skin::save(&self.look);
-                ctx.set_visuals(skin::visuals(&self.look));
+                skin::apply(ctx, &self.look);
             }
             if self.look.transparency > 0 && !skin::see_through_window() {
                 let mut restart = false;
@@ -2625,12 +2625,17 @@ impl App {
 
     /// The now-playing bar, the playlist panel and the Sound window.
     fn player_ui(&mut self, root: &mut egui::Ui, ctx: &egui::Context) {
-        let Some(hash) = self.player.as_ref().filter(|p| p.active() || p.error.is_some()).map(|p| p.queue.hash.clone()) else { return };
+        let Some(hash) = self.player.as_ref().filter(|p| p.active() || p.error.is_some()).map(|p| p.queue.hash.clone()) else {
+            // Nothing plays: a visualizer left in full screen comes back into the window.
+            self.pui.vis.set_full(ctx, false);
+            return;
+        };
         let (done, len) = self.file_state(&hash);
         let files = player::ui::Files { done: &done, len: &len };
         let p = self.player.as_mut().unwrap();
         p.tick(&|f| files.complete(f));
         if !p.active() {
+            self.pui.vis.set_full(ctx, false);
             // Not playing yet (or the engine is missing): just say why.
             let msg = match &self.engine_got {
                 Some(got) => {
@@ -2659,17 +2664,33 @@ impl App {
         let track = p.queue.current().cloned();
         let audio = track.as_ref().is_some_and(|t| matches!(t.kind, player::playlist::Kind::Audio) && t.archive.is_none());
         let local = track.as_ref().filter(|t| audio && files.complete(t.file)).map(|t| p.queue.folder.join(&t.path));
-        let (time, playing) = p.live.lock().map(|l| (l.time, !l.paused)).unwrap_or((0.0, false));
-        let bands = pui.vis.bands(local.as_deref(), time, playing);
-        egui::Panel::bottom("player").show(root, |ui| player::ui::bar(ui, p, pui, &files));
-        if audio && !pui.hide_vis {
+        let (time, playing) = p.live.lock().map(|l| (l.time, !l.paused && !l.idle)).unwrap_or((0.0, false)); // idle: the list has ended
+        let focused = ctx.input(|i| i.focused);
+        let levels = pui.vis.update(local.as_deref(), time, playing, p.sound.speed, focused);
+        let show_vis = audio && !pui.hide_vis;
+        if !show_vis {
+            pui.vis.set_full(ctx, false);
+        }
+        let frame = pui.vis.pace(focused);
+        if !(show_vis && pui.vis.full) {
+            egui::Panel::bottom("player").frame(skin::band(root)).show(root, |ui| player::ui::bar(ui, p, pui, &files));
+        }
+        if show_vis {
             let note = local.is_none().then_some("The visualizer starts once this track has downloaded.");
-            egui::Panel::bottom("visualizer")
-                .resizable(true)
-                .default_size(220.0)
-                .size_range(120.0..=520.0)
-                .show(root, |ui| player::vis::show(ui, &bands, note));
-            ctx.request_repaint_after(Duration::from_millis(33));
+            let title = track.as_ref().map(|t| t.title.clone()).unwrap_or_default();
+            if pui.vis.full {
+                // Full screen: over everything else in the window, which fills the screen.
+                let screen = ctx.content_rect();
+                egui::Area::new(egui::Id::new("zt-vis-full")).order(egui::Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
+                    player::vis::show(ui, &mut pui.vis, screen.size(), &title, note)
+                });
+            } else {
+                egui::Panel::bottom("visualizer").frame(egui::Frame::NONE).resizable(true).default_size(240.0).size_range(120.0..=560.0).show(root, |ui| {
+                    let size = ui.available_size();
+                    player::vis::show(ui, &mut pui.vis, size, &title, note)
+                });
+            }
+            ctx.request_repaint_after(frame);
         }
         if pui.show_playlist {
             egui::Panel::right("playlist").resizable(true).default_size(300.0).size_range(220.0..=520.0).show(root, |ui| {
@@ -2678,8 +2699,12 @@ impl App {
         }
         if pui.show_sound {
             let mut open = true;
-            player::ui::sound(ctx, p, &mut open, audio.then_some(&bands));
+            let theme = pui.vis.theme();
+            player::ui::sound(ctx, p, &mut open, audio.then_some(&levels), theme);
             pui.show_sound = open;
+            if audio {
+                ctx.request_repaint_after(frame); // the equalizer's picture moves with the music
+            }
         }
     }
 
@@ -3221,10 +3246,10 @@ impl eframe::App for App {
         }
         let busy = self.inbox.lock().unwrap().busy;
 
-        egui::Panel::top("top").show(root, |ui| {
+        egui::Panel::top("top").frame(skin::band(root)).show(root, |ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.heading("⚡ ZenTorrent");
+                ui.label(skin::title("⚡ ZenTorrent"));
                 ui.add_space(16.0);
                 // Each tab's icon comes alive with what it stands for (see `tabs`).
                 let downloading = self.facts.iter().any(|f| !f.finished && f.down_mibs > 0.01);
@@ -3274,7 +3299,7 @@ impl eframe::App for App {
                         .hint_text("magnet:?xt=urn:btih:…  or  https://…/file.torrent")
                         .desired_width(ui.available_width() - 260.0),
                 );
-                let go = ui.button("⬇ Download").clicked()
+                let go = ui.add(skin::primary("⬇ Download")).clicked()
                     || (edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
                 if go && !self.link.trim().is_empty() {
                     let link = self.link.trim().to_string();
@@ -3305,7 +3330,7 @@ impl eframe::App for App {
         }
         self.facts = self.collect_facts();
         let mut actions = Vec::new();
-        egui::Panel::left("sidebar").resizable(true).default_size(250.0).size_range(210.0..=400.0).show(root, |ui| {
+        egui::Panel::left("sidebar").frame(skin::band(root)).resizable(true).default_size(250.0).size_range(210.0..=400.0).show(root, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 let floor = self.ledger.ratio_floor();
                 actions = self.sidebar.ui(ui, &self.facts, &self.ledger.labels, floor);

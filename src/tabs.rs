@@ -44,7 +44,14 @@ pub fn tab(ui: &mut egui::Ui, selected: bool, icon: Icon, label: &str, busy: boo
     let v = ui.visuals();
     let accent = icon.accent();
     let p = ui.painter();
-    if selected {
+    if selected && crate::skin::is_graphite() {
+        // quillon.xyz: a raised surface with a hairline round it, and one line under
+        // "you are here".
+        p.rect_filled(rect, 7.0, v.widgets.inactive.weak_bg_fill);
+        p.rect_stroke(rect, 7.0, v.widgets.inactive.bg_stroke, egui::StrokeKind::Inside);
+        let y = rect.bottom() - 1.5;
+        p.line_segment([egui::pos2(rect.left() + 9.0, y), egui::pos2(rect.right() - 9.0, y)], Stroke::new(2.0, crate::skin::accent()));
+    } else if selected {
         // A soft glow in the tab's own colour behind the selection.
         p.rect_filled(rect.expand(2.0), 9.0, accent.gamma_multiply(0.12));
         p.rect_filled(rect, 7.0, v.selection.bg_fill);

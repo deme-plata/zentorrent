@@ -97,6 +97,14 @@ Sort by added, name, size, progress, speed, ratio or status, and filter to **Vid
 - **Inside the archive**: multi-part RAR, ZIP and TAR sets play directly, no unpacking.
 - The video window closes with its close button, **Esc** or **Q** (Esc in fullscreen leaves fullscreen first).
 
+### The Spectral Engine: see your music *(new in 0.10.30)*
+
+<img src="docs/visualizer.png" alt="ZenTorrent's visualizer in full screen (the Rings view), the equalizer with its curve drawn over the live music, and the 3D Swarm view" width="100%">
+
+- **Three views**: **Spectrum** (64 bars with falling caps, a mirror below, left/right level meters), **Rings**, and **Swarm**, the swarm from our 3D page flying to your music. Bass hits send out pulses and sparks.
+- **Full screen** with a double-click, and six colour themes.
+- **An equalizer you draw**: drag across the ten bands. The curve shown is what the filter really does, the bars show the music as it will sound, and the thin line shows how it was before.
+
 ### ✨ Flux MoE — a media assistant on your own computer *(0.9)*
 
 A local model (installed and set up for you through Ollama, on your GPU when it fits) that knows your torrents, files and feed history: give an overview, **top picks** from thousands of feed items mixed across genres with a ⬇ per row, play things, build playlists, and tidy folders behind a preview you approve (with undo). Live progress shows tokens per second, VRAM and whether it runs on the GPU or the CPU.
