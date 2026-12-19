@@ -243,15 +243,19 @@ pub enum Mode {
     Spectrum,
     Rings,
     Swarm,
+    /// The whole track as a coloured wave, the way a DJ deck draws it (Viktor, 2026-12-19:
+    /// "the coloured waveform like on the CDJ").
+    Waveform,
 }
 
 impl Mode {
-    const ALL: [Mode; 3] = [Mode::Spectrum, Mode::Rings, Mode::Swarm];
+    const ALL: [Mode; 4] = [Mode::Spectrum, Mode::Rings, Mode::Swarm, Mode::Waveform];
     fn name(self) -> &'static str {
         match self {
             Mode::Spectrum => "Spectrum",
             Mode::Rings => "Rings",
             Mode::Swarm => "Swarm",
+            Mode::Waveform => "Waveform",
         }
     }
     fn id(self) -> &'static str {
@@ -259,6 +263,7 @@ impl Mode {
             Mode::Spectrum => "spectrum",
             Mode::Rings => "rings",
             Mode::Swarm => "swarm",
+            Mode::Waveform => "waveform",
         }
     }
 }
@@ -313,6 +318,16 @@ impl Theme {
             Theme::Classic => [c(60, 170, 90), c(70, 130, 220), c(170, 120, 230)],
         }
     }
+    /// The waveform's colours for the lows, the mids and the highs. Quillon (the default)
+    /// wears a DJ deck's: deep blue bass, amber mids, white highs. The other themes use
+    /// their own three colours, quiet to loud.
+    fn wave_colours(self) -> [Color32; 3] {
+        match self {
+            Theme::Quillon => [Color32::from_rgb(40, 104, 255), Color32::from_rgb(255, 160, 44), Color32::from_rgb(236, 241, 255)],
+            t => t.stops(),
+        }
+    }
+
     /// The colour of loudness `t` (0 quiet – 1 loud).
     pub fn heat(self, t: f32) -> Color32 {
         let [a, b, c] = self.stops();
@@ -372,6 +387,13 @@ pub struct Vis {
     /// computer turned out too slow for that.
     frame_secs: f32,
     slow: bool,
+    /// The playing position the pictures are drawn at (seconds), set by `update`.
+    t: f64,
+    /// The waveform's whole-track strip, one entry per pixel column, made from this many
+    /// analysis frames at this width (made again when either changes).
+    overview: Option<(usize, usize, Vec<[f32; 3]>)>,
+    /// Where a drag along that strip would jump to (0–1), while the button is held.
+    scrub: Option<f32>,
 }
 
 impl Default for Vis {
@@ -396,6 +418,9 @@ impl Default for Vis {
             full: false,
             frame_secs: 0.016,
             slow: false,
+            t: 0.0,
+            overview: None,
+            scrub: None,
         }
     }
 }
@@ -413,9 +438,12 @@ impl Vis {
         let dt = self.last.replace(now).map(|t| now.duration_since(t).as_secs_f32()).unwrap_or(0.0).min(0.1);
         self.keep_up(dt, focused);
         let t = self.position(time, playing, speed, now);
+        self.t = t;
         let target = match path {
             Some(p) => {
                 if self.analysis.as_ref().is_none_or(|a| a.path != p) {
+                    self.overview = None;
+                    self.scrub = None;
                     let track = Arc::new(Mutex::new(Track::default()));
                     let (out, file) = (track.clone(), p.to_path_buf());
                     let _ = std::thread::Builder::new().name("zt-vis".into()).spawn(move || {
@@ -763,15 +791,49 @@ pub fn eq_graph(ui: &mut egui::Ui, eq: &mut [f32; 10], lv: Option<&Levels>, them
 /// The visualizer, `size` big: the chosen view, and over it (top right) the buttons that
 /// switch view, colours and full screen. In full screen a double-click or Esc leaves, and
 /// the buttons and the mouse pointer hide while the mouse rests.
-pub fn show(ui: &mut egui::Ui, vis: &mut Vis, size: egui::Vec2, title: &str, note: Option<&str>) {
+/// The visualizer. `dur` is the track's length as the player knows it (0 = not yet).
+/// Returns where to jump to (seconds), when the waveform's strip was clicked or dragged.
+pub fn show(ui: &mut egui::Ui, vis: &mut Vis, size: egui::Vec2, title: &str, note: Option<&str>, dur: f64) -> Option<f64> {
     let (mode, theme) = vis.prefs();
-    let (rect, canvas) = ui.allocate_exact_size(size, egui::Sense::click());
+    let (rect, canvas) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
     let p = ui.painter_at(rect);
     let t = ui.input(|i| i.time) as f32;
+    let mut strip = None;
     match mode {
         Mode::Spectrum => spectrum_view(&p, rect, vis, theme),
         Mode::Rings => rings_view(&p, rect, vis, theme, t),
         Mode::Swarm => swarm_view(&p, rect, vis, theme, t),
+        Mode::Waveform => strip = waveform_view(&p, rect, vis, theme, dur),
+    }
+    // The waveform's strip: click to jump, or drag along it and let go.
+    let mut jump = None;
+    let mut on_strip = false;
+    if let Some((over, total)) = strip {
+        let frac = |q: Pos2| ((q.x - over.left()) / over.width()).clamp(0.0, 1.0);
+        let pressed_on = ui.input(|i| i.pointer.press_origin()).is_some_and(|q| over.expand(6.0).contains(q));
+        if let Some(h) = canvas.hover_pos().filter(|q| over.expand(6.0).contains(*q)) {
+            on_strip = true;
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            let at = vis.scrub.unwrap_or(frac(h)) as f64 * total;
+            p.text(egui::pos2(h.x, over.top() - 3.0), egui::Align2::CENTER_BOTTOM, mmss(at), egui::FontId::monospace(11.0), pal::TEXT);
+        }
+        if canvas.dragged() && pressed_on {
+            if let Some(q) = canvas.interact_pointer_pos() {
+                vis.scrub = Some(frac(q));
+            }
+        }
+        if canvas.drag_stopped() {
+            if let Some(f) = vis.scrub.take() {
+                jump = Some(f as f64 * total);
+            }
+        }
+        // On the frame a click is reported the button is already up, and egui no longer
+        // knows where the press began: judge a click by where it happened.
+        if canvas.clicked() {
+            if let Some(q) = canvas.interact_pointer_pos().filter(|q| over.expand(6.0).contains(*q)) {
+                jump = Some(frac(q) as f64 * total);
+            }
+        }
     }
     if let Some(n) = note {
         p.text(rect.left_top() + egui::vec2(12.0, 10.0), egui::Align2::LEFT_TOP, n, egui::FontId::proportional(11.5), pal::MUTE);
@@ -810,12 +872,160 @@ pub fn show(ui: &mut egui::Ui, vis: &mut Vis, size: egui::Vec2, title: &str, not
             vis.choose(pick.0, pick.1);
         }
     }
-    if canvas.double_clicked() {
+    if canvas.double_clicked() && !on_strip {
         want_full = Some(!vis.full);
     }
     if let Some(on) = want_full {
         vis.set_full(ui.ctx(), on);
     }
+    jump
+}
+
+/// m:ss
+fn mmss(secs: f64) -> String {
+    let s = secs.max(0.0) as u64;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+/// A band's 0–255 reading as amplitude relative to the floor of its range: 10^(60 dB·v/20).
+/// Looked up, not computed: the strip reads every band of every frame of a track.
+static AMPLITUDE: std::sync::LazyLock<[f32; 256]> =
+    std::sync::LazyLock::new(|| std::array::from_fn(|i| 10f32.powf(RANGE_DB / 20.0 * i as f32 / 255.0)));
+
+/// One analysis frame as the waveform draws it: the heights (0–1) of its lows, mids and
+/// highs. The height is how loud the frame is (its louder channel over -48…0 dBFS,
+/// squared, so a kick stands well clear of what lies between kicks); the three colours
+/// share it by the balance of the bands' amplitudes. That balance is a ratio, so it does
+/// not depend on the analysis's loudness reference, which rises while a track is decoded:
+/// a quiet intro still looks quiet.
+fn wave(f: &Frame) -> [f32; 3] {
+    let level = f.left.max(f.right) as f32 / 255.0; // 0 = -60 dBFS, 1 = 0 dBFS
+    let dbfs = level * RANGE_DB - RANGE_DB;
+    let a = ((dbfs + 48.0) / 48.0).clamp(0.0, 1.0);
+    let amp = a * a;
+    let part = |r: std::ops::Range<usize>| {
+        let n = r.len() as f32;
+        f.bands[r].iter().map(|&b| AMPLITUDE[b as usize]).sum::<f32>() / n
+    };
+    let (lo, mid, hi) = (part(0..BASS_END), part(BASS_END..MID_END), part(MID_END..BANDS));
+    let top = lo.max(mid).max(hi).max(1e-6);
+    [amp * (lo / top).sqrt(), amp * (mid / top).sqrt(), amp * (hi / top).sqrt()]
+}
+
+/// The tallest of each part over frames `a..b` (what a column wider than a frame shows).
+fn wave_max(frames: &[Frame], a: usize, b: usize) -> Option<[f32; 3]> {
+    let b = b.min(frames.len());
+    if a >= b {
+        return frames.get(a).map(wave);
+    }
+    Some(frames[a..b].iter().map(wave).fold([0.0; 3], |m, w| [m[0].max(w[0]), m[1].max(w[1]), m[2].max(w[2])]))
+}
+
+/// One column of the wave around `mid`: the three parts, tallest behind, each brightest
+/// at the middle line.
+fn wave_column(m: &mut egui::Mesh, x0: f32, x1: f32, mid: f32, half: f32, h: [f32; 3], colours: [Color32; 3], alpha: f32) {
+    let mut order = [0, 1, 2];
+    order.sort_by(|&i, &j| h[j].total_cmp(&h[i]));
+    for i in order {
+        let v = h[i] * half;
+        if v < 0.5 {
+            continue;
+        }
+        let c = colours[i].gamma_multiply(alpha);
+        let edge = colours[i].gamma_multiply(alpha * 0.62);
+        quad(m, Rect::from_min_max(egui::pos2(x0, mid - v), egui::pos2(x1, mid)), edge, c);
+        quad(m, Rect::from_min_max(egui::pos2(x0, mid), egui::pos2(x1, mid + v)), c, edge);
+    }
+}
+
+/// Waveform: eight seconds of the track scrolling past a fixed playhead (what has played
+/// to its left, a little dimmer), and under it the whole track as one strip, played part
+/// dimmed, that can be clicked or dragged to jump. Returns the strip and the length it
+/// stands for, for `show` to make it clickable.
+fn waveform_view(p: &egui::Painter, rect: Rect, vis: &mut Vis, theme: Theme, dur: f64) -> Option<(Rect, f64)> {
+    backdrop(p, rect);
+    let colours = theme.wave_colours();
+    let oh = (rect.height() * 0.17).clamp(16.0, 48.0);
+    let over = Rect::from_min_max(egui::pos2(rect.left() + 14.0, rect.bottom() - 10.0 - oh), egui::pos2(rect.right() - 14.0, rect.bottom() - 10.0));
+    let zoom = Rect::from_min_max(egui::pos2(rect.left(), rect.top() + 38.0), egui::pos2(rect.right(), over.top() - 20.0));
+    let track = vis.analysis.as_ref().map(|a| a.track.clone())?;
+    let track = track.lock().unwrap();
+    let rate = if track.rate > 0.0 { track.rate as f64 } else { 44_100.0 };
+    // Frame i is centred half a window after i/60 s.
+    let lead = WINDOW as f64 / (2.0 * rate);
+    let frame_at = |secs: f64| ((secs - lead) * FPS).max(0.0) as usize;
+    let analysed = track.frames.len() as f64 / FPS + lead;
+    let total = dur.max(analysed).max(0.001);
+    let now = vis.t.clamp(0.0, total);
+
+    // The wave around the playhead.
+    if zoom.height() > 12.0 {
+        let (mid, half) = (zoom.center().y, zoom.height() / 2.0 - 2.0);
+        let span = if zoom.width() < 520.0 { 6.0 } else { 8.0 };
+        let px_per_s = zoom.width() as f64 / span;
+        let head = zoom.center().x;
+        p.line_segment([egui::pos2(zoom.left(), mid), egui::pos2(zoom.right(), mid)], Stroke::new(1.0, pal::LINE));
+        let mut m = egui::Mesh::default();
+        let step = 2.0;
+        let mut x = zoom.left();
+        while x < zoom.right() {
+            let t0 = now + (x - head) as f64 / px_per_s;
+            let t1 = t0 + step as f64 / px_per_s;
+            if t1 > 0.0 && t0 < analysed {
+                if let Some(h) = wave_max(&track.frames, frame_at(t0), frame_at(t1).max(frame_at(t0) + 1)) {
+                    wave_column(&mut m, x, x + step - 0.4, mid, half, h, colours, if x < head { 0.66 } else { 1.0 });
+                }
+            }
+            x += step;
+        }
+        p.add(egui::Shape::mesh(m));
+        // A faint tick every second, so the scrolling reads as time.
+        let first = (now - span / 2.0).ceil();
+        let mut s = first;
+        while s <= now + span / 2.0 {
+            let tx = head + ((s - now) * px_per_s) as f32;
+            p.line_segment([egui::pos2(tx, zoom.bottom() - 4.0), egui::pos2(tx, zoom.bottom())], Stroke::new(1.0, pal::LINE2));
+            s += 1.0;
+        }
+        p.line_segment([egui::pos2(head, zoom.top()), egui::pos2(head, zoom.bottom())], Stroke::new(2.0, pal::CORAL));
+        p.circle_filled(egui::pos2(head, zoom.top() + 2.0), 3.0, pal::CORAL);
+    }
+
+    // The whole track.
+    p.rect_filled(over, 3.0, pal::INK2);
+    let cols = over.width().max(1.0) as usize;
+    let have = track.frames.len();
+    if vis.overview.as_ref().is_none_or(|(n, w, _)| *n != have || *w != cols) {
+        let heights = (0..cols)
+            .map(|c| {
+                let (t0, t1) = (c as f64 / cols as f64 * total, (c + 1) as f64 / cols as f64 * total);
+                if t0 >= analysed {
+                    return [0.0; 3];
+                }
+                wave_max(&track.frames, frame_at(t0), frame_at(t1).max(frame_at(t0) + 1)).unwrap_or([0.0; 3])
+            })
+            .collect();
+        vis.overview = Some((have, cols, heights));
+    }
+    let played = over.left() + (now / total) as f32 * over.width();
+    if let Some((_, _, heights)) = &vis.overview {
+        let (mid, half) = (over.center().y, over.height() / 2.0 - 1.5);
+        let mut m = egui::Mesh::default();
+        for (c, h) in heights.iter().enumerate() {
+            let x = over.left() + c as f32;
+            wave_column(&mut m, x, x + 1.0, mid, half, *h, colours, if x < played { 0.42 } else { 0.95 });
+        }
+        p.add(egui::Shape::mesh(m));
+    }
+    p.line_segment([egui::pos2(played, over.top() - 2.0), egui::pos2(played, over.bottom() + 2.0)], Stroke::new(2.0, pal::CORAL));
+    if let Some(f) = vis.scrub {
+        let x = over.left() + f * over.width();
+        p.line_segment([egui::pos2(x, over.top() - 2.0), egui::pos2(x, over.bottom() + 2.0)], Stroke::new(1.5, pal::TEXT));
+    }
+    let small = egui::FontId::monospace(11.0);
+    p.text(egui::pos2(over.left(), over.top() - 3.0), egui::Align2::LEFT_BOTTOM, mmss(now), small.clone(), pal::SOFT);
+    p.text(egui::pos2(over.right(), over.top() - 3.0), egui::Align2::RIGHT_BOTTOM, format!("-{}", mmss(total - now)), small, pal::SOFT);
+    Some((over, total))
 }
 
 /// A small dark button over the picture; the chosen one wears the coral line.
@@ -1137,6 +1347,71 @@ fn swarm_view(p: &egui::Painter, rect: Rect, vis: &Vis, theme: Theme, t: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A frame whose louder channel sits at `dbfs`, its bands `lo`/`mid`/`hi` (0–255).
+    fn frame(dbfs: f32, lo: u8, mid: u8, hi: u8) -> Frame {
+        let level = (((dbfs + RANGE_DB) / RANGE_DB).clamp(0.0, 1.0) * 255.0) as u8;
+        let mut bands = [0u8; BANDS];
+        for (b, o) in bands.iter_mut().enumerate() {
+            *o = if b < BASS_END { lo } else if b < MID_END { mid } else { hi };
+        }
+        Frame { bands, left: level, right: level / 2 }
+    }
+
+    #[test]
+    fn the_wave_is_loudness_shared_by_the_balance_of_the_parts() {
+        // Silence draws nothing.
+        assert_eq!(wave(&frame(-60.0, 200, 200, 200)), [0.0; 3]);
+        // A kick: loud, mostly bass. The bass part is the tallest and as tall as the frame is loud.
+        let kick = wave(&frame(-3.0, 250, 150, 90));
+        assert!(kick[0] > kick[1] && kick[1] > kick[2], "{kick:?}");
+        let a = (45.0f32 / 48.0).powi(2);
+        assert!((kick[0] - a).abs() < 0.02, "{kick:?} vs {a}");
+        // A hi-hat: the highs lead.
+        let hat = wave(&frame(-12.0, 60, 120, 240));
+        assert!(hat[2] > hat[1] && hat[1] > hat[0], "{hat:?}");
+        // The same music 20 dB quieter is drawn smaller, in the same proportions.
+        let soft = wave(&frame(-23.0, 250, 150, 90));
+        assert!(soft[0] < kick[0] * 0.5);
+        assert!(((soft[1] / soft[0]) - (kick[1] / kick[0])).abs() < 1e-4);
+    }
+
+    /// The analysis scales the bands against the loudest moment found SO FAR, so the
+    /// same sound reads higher in a quiet intro than after the drop. The wave must not
+    /// care: its colours come from ratios between the parts, its height from the
+    /// channel level, which is against full scale.
+    #[test]
+    fn a_shifted_band_reference_does_not_change_the_wave() {
+        let early = wave(&frame(-30.0, 230, 190, 150)); // read against a low reference
+        let late = wave(&frame(-30.0, 190, 150, 110)); // the same sound, reference 9.4 dB higher
+        for i in 0..3 {
+            assert!((early[i] - late[i]).abs() < 1e-3, "{early:?} vs {late:?}");
+        }
+        // And a quiet intro stays visibly smaller than the drop.
+        let drop = wave(&frame(-4.0, 190, 150, 110));
+        assert!(early[0] < drop[0] * 0.4, "{early:?} vs {drop:?}");
+    }
+
+    #[test]
+    fn a_column_wider_than_a_frame_shows_its_tallest_frame() {
+        let frames = vec![frame(-40.0, 200, 100, 100), frame(-3.0, 250, 150, 90), frame(-40.0, 100, 100, 200)];
+        let m = wave_max(&frames, 0, 3).unwrap();
+        assert_eq!(m[0], wave(&frames[1])[0]);
+        assert!(m[2] >= wave(&frames[2])[2]);
+        // Past the end of what is analysed: nothing.
+        assert!(wave_max(&frames, 5, 9).is_none());
+    }
+
+    #[test]
+    fn the_waveform_is_a_view_that_is_remembered_by_name() {
+        assert!(Mode::ALL.contains(&Mode::Waveform));
+        let ids: Vec<&str> = Mode::ALL.iter().map(|m| m.id()).collect();
+        assert_eq!(ids, ["spectrum", "rings", "swarm", "waveform"]);
+        assert_eq!(mmss(185.9), "3:05");
+        // Quillon's waveform wears a DJ deck's colours: blue lows, amber mids, white highs.
+        let [lo, mid, hi] = Theme::Quillon.wave_colours();
+        assert!(lo.b() > lo.r() && mid.r() > mid.b() && hi.r() > 220 && hi.g() > 220 && hi.b() > 220);
+    }
 
     /// One second of a tone at 44.1 kHz, stereo; the right channel half as loud.
     fn tone(hz: f32) -> Vec<f32> {

@@ -2712,17 +2712,31 @@ impl App {
         if show_vis {
             let note = local.is_none().then_some("The visualizer starts once this track has downloaded.");
             let title = track.as_ref().map(|t| t.title.clone()).unwrap_or_default();
-            if pui.vis.full {
+            // The track's length for the waveform's whole-track strip (0 until known).
+            let dur = p.live.lock().map(|l| l.duration).ok().filter(|d| *d > 0.0).or(track.as_ref().and_then(|t| t.duration)).unwrap_or(0.0);
+            let jump = if pui.vis.full {
                 // Full screen: over everything else in the window, which fills the screen.
                 let screen = ctx.content_rect();
-                egui::Area::new(egui::Id::new("zt-vis-full")).order(egui::Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
-                    player::vis::show(ui, &mut pui.vis, screen.size(), &title, note)
-                });
+                egui::Area::new(egui::Id::new("zt-vis-full"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(screen.min)
+                    .show(ctx, |ui| player::vis::show(ui, &mut pui.vis, screen.size(), &title, note, dur))
+                    .inner
             } else {
-                egui::Panel::bottom("visualizer").frame(egui::Frame::NONE).resizable(true).default_size(240.0).size_range(120.0..=560.0).show(root, |ui| {
-                    let size = ui.available_size();
-                    player::vis::show(ui, &mut pui.vis, size, &title, note)
-                });
+                egui::Panel::bottom("visualizer")
+                    .frame(egui::Frame::NONE)
+                    .resizable(true)
+                    .default_size(240.0)
+                    .size_range(120.0..=560.0)
+                    .show(root, |ui| {
+                        let size = ui.available_size();
+                        player::vis::show(ui, &mut pui.vis, size, &title, note, dur)
+                    })
+                    .inner
+            };
+            // A click or drag on the waveform's strip: jump there.
+            if let Some(at) = jump {
+                p.seek(at);
             }
             ctx.request_repaint_after(frame);
         }
