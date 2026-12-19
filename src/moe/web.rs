@@ -21,6 +21,16 @@ const MAX_PAGE: usize = 2 * 1024 * 1024;
 /// Search words are a few words, not a paragraph.
 pub const MAX_QUERY: usize = 200;
 
+/// Web search is OFF in this version (0.10.31). Measured 2026-12-19: DuckDuckGo's results
+/// page refuses programs — a robot check for ZenTorrent's own HTTP/2 client even from a
+/// fresh address (Stockholm, where curl got results a minute before), and its robots.txt
+/// says `Disallow: /html` and `/lite`. We do not get past that. The next version moves
+/// the search to DuckDuckGo's official Instant Answer API (api.duckduckgo.com), the door
+/// it made for programs (encyclopedia-style answers), and switches this on after a real
+/// qwen test (Viktor: "Waveform now", 2026-12-19). While it is false, `client` gives no
+/// client, so no model is offered `search_web` and the tab hides its checkbox.
+pub const WEB_SEARCH: bool = false;
+
 /// Tests point the search at a stand-in DuckDuckGo on 127.0.0.1.
 #[cfg(test)]
 pub static TEST_ENDPOINT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
@@ -60,13 +70,13 @@ impl std::fmt::Display for Fail {
     }
 }
 
-/// The web search's own client. HTTP/2 is allowed here and only here: DuckDuckGo
-/// answers an HTTP/1.1 request with its robot check (measured from Epsilon,
-/// 2026-12-19: curl HTTP/2 200, the same request forced to HTTP/1.1 202, ZenTorrent's
-/// HTTP/1.1 client 403). `proxy` = the VPN's socks5h URL when the tunnel is up.
-/// None when that proxy cannot be set up: then there is no web search, never a
-/// direct one past the VPN.
+/// The web search's own client (None while `WEB_SEARCH` is off). `proxy` = the VPN's
+/// socks5h URL when the tunnel is up. None too when that proxy cannot be set up: then
+/// there is no web search, never a direct one past the VPN.
 pub fn client(proxy: Option<String>) -> Option<reqwest::Client> {
+    if !WEB_SEARCH {
+        return None;
+    }
     let mut b = reqwest::Client::builder()
         .user_agent(crate::rss::UA)
         .https_only(true)
@@ -292,7 +302,8 @@ pub mod tests {
         assert_eq!(parse(&page(&[])), Ok(vec![]));
     }
 
-    /// reqwest's http2 feature is on for the web search only. Every other client that can
+    /// Should reqwest's http2 feature be turned on for the web search (it was, briefly, on
+    /// 2026-12-19, and Cargo then turns it on for every client), every other client that can
     /// reach an outside server (trackers, feeds, log-in, VPN, updater, player engine, OMDb,
     /// Claude, librqbit's tracker client) must say `http1_only()`, so trackers and the
     /// update channel see exactly what they saw before 0.10.31. Loopback-only clients
@@ -333,6 +344,13 @@ pub mod tests {
         }
         // librqbit's unused API client (http_api_client.rs) is not compiled into ZenTorrent.
         assert!(unpinned.is_empty(), "clients that could start speaking HTTP/2: {unpinned:?}");
+    }
+
+    #[test]
+    fn web_search_is_off_in_this_version() {
+        assert!(!WEB_SEARCH, "switch it on only with the official API and a real qwen test");
+        assert!(client(None).is_none() && client(Some("socks5h://127.0.0.1:1".into())).is_none());
+        assert!(crate::vpn::Vpn::Off.web_client().is_none());
     }
 
     #[test]

@@ -308,7 +308,7 @@ fn main() -> eframe::Result<()> {
             std::process::exit(2);
         };
         let Some(http) = moe::web::client(None) else {
-            eprintln!("error: no web client");
+            eprintln!("Web search is not in this version yet: DuckDuckGo's results page refuses programs. A later version uses its official answers.");
             std::process::exit(1);
         };
         match rt.block_on(moe::web::search(&http, words, 10)) {

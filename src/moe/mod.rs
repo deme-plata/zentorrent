@@ -683,7 +683,8 @@ impl Moe {
                     self.save_settings();
                 }
                 let mut web = !self.settings.no_web;
-                if ui
+                if crate::moe::web::WEB_SEARCH
+                    && ui
                     .checkbox(&mut web, "Web search")
                     .on_hover_text(
                         "Let Flux MoE look things up on the internet with DuckDuckGo (news, the latest album, release dates). \

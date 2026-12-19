@@ -10,9 +10,10 @@ librqbit = { version = "9.0.1", default-features = false, features = ["rust-tls"
 eframe = { version = "0.35", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 rfd = "0.17"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "signal", "io-std"] }
-# http2: only Flux MoE's web search uses it (DuckDuckGo treats HTTP/1.1 as a robot). Every
-# other client, the torrent engine's tracker client included, is pinned to HTTP/1.1.
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "socks", "http2"] }
+# No http2: the web search that needed it is off (src/moe/web.rs, WEB_SEARCH). Every client
+# that reaches an outside server is pinned to HTTP/1.1 anyway, so turning it on later
+# changes nothing for trackers or the updater (test: only_the_web_search_may_speak_http2).
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "socks"] }
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 quick-xml = "0.41"
