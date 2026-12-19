@@ -721,7 +721,11 @@ impl Session {
                     b
                 };
 
+                // ZenTorrent patch: HTTP/1.1 only. ZenTorrent turns reqwest's http2 feature on
+                // for its web search, and Cargo then turns it on here too; trackers keep
+                // seeing exactly what they saw before.
                 builder
+                    .http1_only()
                     .user_agent(&client_name_and_version)
                     .build()
                     .context("error building HTTP(S) client")?

@@ -42,6 +42,7 @@ pub struct Artifact {
 fn client() -> reqwest::Client {
     reqwest::Client::builder()
         .user_agent(concat!("ZenTorrent/", env!("CARGO_PKG_VERSION"), " updater"))
+        .http1_only()
         .timeout(std::time::Duration::from_secs(300))
         .build()
         .expect("http client")

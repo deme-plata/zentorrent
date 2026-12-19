@@ -26,6 +26,7 @@ pub const UA: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 F
 pub fn http() -> reqwest::Client {
     reqwest::Client::builder()
         .user_agent(UA)
+        .http1_only() // as trackers have always seen it (HTTP/2 is for the web search only)
         // A dead connection is given up on fast; `fetch` then retries.
         .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(30))
@@ -578,6 +579,7 @@ pub async fn login(feed_url: &str, username: &str, password: &str) -> anyhow::Re
     let base = site_root(feed_url).ok_or_else(|| anyhow::anyhow!("feed link has no host"))?;
     let client = reqwest::Client::builder()
         .user_agent(UA)
+        .http1_only()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(30))
         .build()?;

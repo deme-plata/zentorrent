@@ -62,3 +62,9 @@ network watchdog calls it every 30 s while a download that was getting data has 
 connected peer, so after a VPN drop it starts again within about half a minute of the
 connection coming back, without asking the trackers (that is what its slower full restart
 does). Search "ZenTorrent patch".
+
+Seventh (2026-12-19), in `librqbit/src/session.rs`: the tracker client is built `.http1_only()`.
+ZenTorrent 0.10.31 turns on reqwest's `http2` feature for Flux MoE's web search (DuckDuckGo
+answers HTTP/1.1 with a robot check), and Cargo turns a feature on for every user of the same
+crate, so without this line trackers reached over HTTPS would start getting HTTP/2. With it they
+see exactly what they saw before. Search "ZenTorrent patch".

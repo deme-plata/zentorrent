@@ -226,7 +226,7 @@ fn main() -> eframe::Result<()> {
             std::process::exit(2);
         };
         let folder = args.get(3).filter(|a| !a.starts_with("--")).map(PathBuf::from).unwrap_or_else(default_dir);
-        let lib = moe::skills::Library { folder, torrents: Vec::new(), feeds: history::History::load().entries, web: Some(rss::http()) };
+        let lib = moe::skills::Library { folder, torrents: Vec::new(), feeds: history::History::load().entries, web: moe::web::client(None) };
         let model = args.iter().position(|a| a == "--model").and_then(|i| args.get(i + 1)).cloned();
         if let Err(e) = rt.block_on(moe::ask(question, lib, args.iter().any(|a| a == "--cpu"), model)) {
             eprintln!("error: {e}");
@@ -300,6 +300,31 @@ fn main() -> eframe::Result<()> {
     }
 
     // `zentorrent --feed <url>`: print what ZenTorrent sees in an RSS feed.
+    // `--web "<words>"`: Flux MoE's web search on its own (DuckDuckGo, no model), to see
+    // what it would read. Direct connection: this is a terminal test, not the app.
+    if args.get(1).map(String::as_str) == Some("--web") {
+        let Some(words) = args.get(2) else {
+            eprintln!("usage: zentorrent --web \"<search words>\"");
+            std::process::exit(2);
+        };
+        let Some(http) = moe::web::client(None) else {
+            eprintln!("error: no web client");
+            std::process::exit(1);
+        };
+        match rt.block_on(moe::web::search(&http, words, 10)) {
+            Ok(hits) => {
+                println!("{} results from DuckDuckGo for “{words}”", hits.len());
+                for h in hits {
+                    println!("\n{}\n  {}\n  {}", h.title, h.url, h.snippet);
+                }
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
     if args.get(1).map(String::as_str) == Some("--feed") {
         let Some(url) = args.get(2).cloned() else {
             eprintln!("usage: zentorrent --feed <rss url>");
@@ -677,6 +702,9 @@ struct App {
     store: rss::FeedStore,
     fv: FeedView,
     http: reqwest::Client,
+    /// Flux MoE's web search client (HTTP/2, through the tunnel when the VPN is up); None
+    /// when the VPN is wanted but down. Changes with `vpn`.
+    web_http: Option<reqwest::Client>,
     /// Settings → Look.
     look: skin::Look,
     upd: Upd,
@@ -812,6 +840,7 @@ impl App {
             store: rss::FeedStore::load(),
             fv: FeedView::default(),
             http: vpn.http(),
+            web_http: vpn.web_client(),
             look,
             upd: Upd::Checking,
             upd_checked: None,
@@ -2191,11 +2220,13 @@ impl App {
             self.vpn_retry_at = Instant::now() + VPN_RETRY;
             let Ok(v) = self.rt.block_on(h) else { return };
             if !v.is_up() {
+                self.web_http = v.web_client();
                 self.vpn = v;
                 return;
             }
             let (session, error) = engine::start(&self.rt, &self.folder, &v);
             self.http = v.http();
+            self.web_http = v.web_client();
             self.vpn = v;
             self.session = session;
             self.session_error = error;
@@ -2577,12 +2608,9 @@ impl App {
                 }
             })
             .collect();
-        // Web search rides on the app's own client (the tunnel when the VPN is up). VPN wanted but
-        // down: no web search at all, as the kill switch holds for everything else.
-        let web = match &self.vpn {
-            vpn::Vpn::Failed(_) => None,
-            _ => Some(self.http.clone()),
-        };
+        // Web search: through the tunnel when the VPN is up; VPN wanted but down = no web
+        // search at all, as the kill switch holds for everything else (`Vpn::web_client`).
+        let web = self.web_http.clone();
         moe::skills::Library { folder: self.folder.clone(), torrents, feeds: self.feed_hist.entries.clone(), web }
     }
 
@@ -2923,6 +2951,7 @@ fn spawn_meta_worker(
     rt.spawn(async move {
         let http = reqwest::Client::builder()
             .user_agent(concat!("ZenTorrent/", env!("CARGO_PKG_VERSION"), " (+ratings via OMDb)"))
+            .http1_only()
             .https_only(true)
             .timeout(Duration::from_secs(20))
             .build()

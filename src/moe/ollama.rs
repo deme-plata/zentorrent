@@ -410,7 +410,7 @@ pub fn parse_manifest(body: &[u8], sig: &str) -> Result<AiManifest, String> {
 }
 
 pub async fn manifest() -> Result<AiManifest, String> {
-    let c = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().map_err(|e| e.to_string())?;
+    let c = reqwest::Client::builder().http1_only().timeout(Duration::from_secs(30)).build().map_err(|e| e.to_string())?;
     let get = |name: String| {
         let c = c.clone();
         async move {
@@ -499,6 +499,7 @@ pub async fn wake() -> Result<(), String> {
 /// Download `inst` to `dest`, hashing as it streams; refuse any size or SHA-256 mismatch.
 async fn download_verified(inst: &Installer, dest: &PathBuf, say: &impl Fn(Setup)) -> Result<(), String> {
     let mut r = reqwest::Client::builder()
+        .http1_only()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(4 * 3600))
         .build()

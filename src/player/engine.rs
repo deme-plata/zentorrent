@@ -32,6 +32,7 @@ pub fn needed() -> bool {
 pub async fn fetch(proxy: Option<String>, got: Arc<AtomicU64>) -> Result<(), String> {
     let mut b = reqwest::Client::builder()
         .user_agent(concat!("ZenTorrent/", env!("CARGO_PKG_VERSION"), " player"))
+        .http1_only()
         .connect_timeout(std::time::Duration::from_secs(15))
         .timeout(std::time::Duration::from_secs(30 * 60));
     if let Some(p) = proxy {

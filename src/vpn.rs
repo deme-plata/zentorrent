@@ -145,6 +145,16 @@ impl Vpn {
         }
     }
 
+    /// The client Flux MoE's web search uses: through the tunnel when it is up, direct
+    /// when the VPN is off, and none at all when the VPN is wanted but down (kill switch).
+    pub fn web_client(&self) -> Option<reqwest::Client> {
+        match self {
+            Vpn::Off => crate::moe::web::client(None),
+            Vpn::Up { proxy, .. } => crate::moe::web::client(Some(format!("socks5h://{}", proxy.local_addr()))),
+            Vpn::Failed(_) => None,
+        }
+    }
+
     pub fn is_up(&self) -> bool {
         matches!(self, Vpn::Up { .. })
     }
@@ -169,6 +179,7 @@ impl Vpn {
         let Vpn::Up { proxy, .. } = self else { return crate::rss::http() };
         reqwest::Client::builder()
             .user_agent(crate::rss::UA)
+            .http1_only()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
             .proxy(reqwest::Proxy::all(format!("socks5h://{}", proxy.local_addr())).expect("socks5h url"))

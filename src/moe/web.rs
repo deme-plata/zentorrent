@@ -60,6 +60,24 @@ impl std::fmt::Display for Fail {
     }
 }
 
+/// The web search's own client. HTTP/2 is allowed here and only here: DuckDuckGo
+/// answers an HTTP/1.1 request with its robot check (measured from Epsilon,
+/// 2026-12-19: curl HTTP/2 200, the same request forced to HTTP/1.1 202, ZenTorrent's
+/// HTTP/1.1 client 403). `proxy` = the VPN's socks5h URL when the tunnel is up.
+/// None when that proxy cannot be set up: then there is no web search, never a
+/// direct one past the VPN.
+pub fn client(proxy: Option<String>) -> Option<reqwest::Client> {
+    let mut b = reqwest::Client::builder()
+        .user_agent(crate::rss::UA)
+        .https_only(true)
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(20));
+    if let Some(p) = proxy {
+        b = b.proxy(reqwest::Proxy::all(p).ok()?);
+    }
+    b.build().ok()
+}
+
 /// Search DuckDuckGo for `query` with `http`; at most `limit` results.
 pub async fn search(http: &reqwest::Client, query: &str, limit: usize) -> Result<Vec<Hit>, Fail> {
     let body: String = url::form_urlencoded::Serializer::new(String::new()).append_pair("q", query).finish();
@@ -272,6 +290,49 @@ pub mod tests {
         let html = r#"<html><script src="/dist/anomaly.js?sv=lite&cc=botnet"></script><div class="anomaly-modal__mask"></div></html>"#;
         assert_eq!(parse(html), Err(Fail::RobotCheck));
         assert_eq!(parse(&page(&[])), Ok(vec![]));
+    }
+
+    /// reqwest's http2 feature is on for the web search only. Every other client that can
+    /// reach an outside server (trackers, feeds, log-in, VPN, updater, player engine, OMDb,
+    /// Claude, librqbit's tracker client) must say `http1_only()`, so trackers and the
+    /// update channel see exactly what they saw before 0.10.31. Loopback-only clients
+    /// (`no_proxy`: Ollama, MCP) never negotiate HTTP/2 and are left as they are.
+    #[test]
+    fn only_the_web_search_may_speak_http2() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = vec![root.join("vendor/librqbit/src/session.rs")];
+        let mut dirs = vec![root.join("src")];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    dirs.push(p);
+                } else if p.extension().is_some_and(|x| x == "rs") && !p.ends_with("moe/web.rs") {
+                    files.push(p);
+                }
+            }
+        }
+        let mut unpinned = Vec::new();
+        for f in &files {
+            let src = std::fs::read_to_string(f).unwrap();
+            // Test code builds plain-http clients against local stand-ins.
+            let code = src.split("#[cfg(test)]").next().unwrap();
+            let lines: Vec<&str> = code.lines().collect();
+            for (i, l) in lines.iter().enumerate() {
+                if !(l.contains("Client::builder()") || l.contains("ClientBuilder::new()")) {
+                    continue;
+                }
+                let stmt = lines[i..lines.len().min(i + 14)].join("\n");
+                let stmt = stmt.split(".build()").next().unwrap_or("");
+                // librqbit's builder is picked in one place and finished a few lines on.
+                let finish = if f.ends_with("session.rs") { lines[i..lines.len().min(i + 24)].join("\n") } else { stmt.to_string() };
+                if !(stmt.contains("http1_only") || finish.contains("http1_only") || stmt.contains("no_proxy")) {
+                    unpinned.push(format!("{}:{}", f.strip_prefix(root).unwrap().display(), i + 1));
+                }
+            }
+        }
+        // librqbit's unused API client (http_api_client.rs) is not compiled into ZenTorrent.
+        assert!(unpinned.is_empty(), "clients that could start speaking HTTP/2: {unpinned:?}");
     }
 
     #[test]

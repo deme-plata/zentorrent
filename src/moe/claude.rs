@@ -201,7 +201,7 @@ fn append(block: &mut Value, field: &str, piece: &str) {
 /// Stream one chat turn from Claude. `on_text` gets the visible text as it arrives.
 pub async fn chat(base: &str, key: &str, model: &str, messages: &[Value], tools: &Value, mut on_text: impl FnMut(&str)) -> Result<Reply, String> {
     let started = Instant::now();
-    let client = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(600)).build().map_err(|e| e.to_string())?;
+    let client = reqwest::Client::builder().http1_only().connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(600)).build().map_err(|e| e.to_string())?;
     let mut r = client
         .post(format!("{base}/v1/messages"))
         .header("x-api-key", key)
