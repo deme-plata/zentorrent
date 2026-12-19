@@ -88,7 +88,8 @@ impl mcp::Host for Headless {
                 }
             })
             .collect();
-        Library { folder: self.folder.clone(), torrents, feeds: self.history.lock().unwrap().entries.clone() }
+        // Served over MCP to outside AIs: no web search (they have their own).
+        Library { folder: self.folder.clone(), torrents, feeds: self.history.lock().unwrap().entries.clone(), web: None }
     }
 
     fn act(&self, a: Action) -> Result<String, String> {

@@ -1334,6 +1334,7 @@ mod tests {
             folder: root.clone(),
             torrents: vec![tor("Debian", &t1, "debian-13-amd64-netinst.iso", 100, 1.0), tor("Fedora", &t2, "Fedora-41-x86_64.iso", 2000, 0.4)],
             feeds: Vec::new(),
+            web: None,
         };
         let found = images(&lib);
         let names: Vec<(&str, bool)> = found.iter().map(|i| (i.name.as_str(), i.ready)).collect();

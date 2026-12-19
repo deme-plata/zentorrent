@@ -22,6 +22,7 @@ pub mod distros;
 pub mod skills;
 mod text;
 pub mod vm;
+pub mod web;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -114,6 +115,10 @@ struct Settings {
     /// Where Ollama keeps the models, when the user moved them (off a full drive).
     #[serde(default)]
     models_dir: Option<std::path::PathBuf>,
+    /// The user switched web search (DuckDuckGo) off. Stored the other way round so a
+    /// fresh install, and every settings file from before 0.10.31, has it on.
+    #[serde(default)]
+    no_web: bool,
 }
 
 /// A models folder the user picked, waiting for their OK.
@@ -378,8 +383,11 @@ impl Moe {
         });
     }
 
-    pub fn send(&mut self, text: String, rt: &tokio::runtime::Runtime, ctx: &egui::Context, lib: Library) {
+    pub fn send(&mut self, text: String, rt: &tokio::runtime::Runtime, ctx: &egui::Context, mut lib: Library) {
         let Status::Ready(model) = &self.status else { return };
+        if self.settings.no_web {
+            lib.web = None;
+        }
         let model = model.clone();
         self.lines.push(Line::User(text.clone()));
         self.busy = true;
@@ -398,7 +406,7 @@ impl Moe {
             stats: ollama::Stats::default(),
             load: Default::default(),
             residency: None,
-            prompt_tokens: (messages.iter().map(|m| m.to_string().len()).sum::<usize>() + skills::tools().to_string().len()) / 4,
+            prompt_tokens: (messages.iter().map(|m| m.to_string().len()).sum::<usize>() + skills::tools_for(lib.web.is_some()).to_string().len()) / 4,
             stop: Arc::new(AtomicBool::new(false)),
         };
         gauge::start(run.load.clone(), run.stop.clone());
@@ -672,6 +680,19 @@ impl Moe {
                     ctx.request_repaint();
                 }
                 if ui.checkbox(&mut self.settings.cpu_only, "CPU only").on_hover_text("Keep the model off the graphics card (slower, cooler).").changed() {
+                    self.save_settings();
+                }
+                let mut web = !self.settings.no_web;
+                if ui
+                    .checkbox(&mut web, "Web search")
+                    .on_hover_text(
+                        "Let Flux MoE look things up on the internet with DuckDuckGo (news, the latest album, release dates). \
+                         Only the search words leave this computer, through the VPN when it is on; with the VPN wanted \
+                         but down, it does not search at all.",
+                    )
+                    .changed()
+                {
+                    self.settings.no_web = !web;
                     self.save_settings();
                 }
                 if ui
@@ -1280,7 +1301,7 @@ async fn agent(
     memory: &Mutex<Memory>,
     on: &(impl Fn(Ev) + Sync),
 ) -> Result<Vec<Value>, String> {
-    let tools = skills::tools();
+    let tools = skills::tools_for(lib.web.is_some());
     let first_new = messages.len();
     // A Claude model answers from Anthropic, on the user's key; anything else is local.
     let key = match claude::is(model) {
@@ -1349,6 +1370,16 @@ async fn agent(
                 Some(_) => on(Ev::Tool("it said it was done, but called no tool: nothing was started or saved".into())),
                 None => {}
             }
+            // "I can't search the internet" while it can (or "I searched" without searching):
+            // once, send it back to search.
+            if lib.web.is_some() && !nudged {
+                if let Some(note) = skills::web_nudge(&reply.content, &used) {
+                    nudged = true;
+                    on(Ev::Tool("it said it could not search, or had searched without doing it — reminded it that it can".into()));
+                    messages.push(json!({"role": "user", "content": note}));
+                    continue;
+                }
+            }
             return Ok(remember(messages.split_off(first_new)));
         }
         for call in &reply.tool_calls {
@@ -1359,7 +1390,10 @@ async fn agent(
                 Value::String(s) => serde_json::from_str(s).unwrap_or(Value::Null),
                 v => v.clone(),
             };
-            let out = {
+            // The web search waits on the internet, so it runs here (no lock held), not in `run`.
+            let out = if name == skills::SEARCH_WEB && lib.web.is_some() {
+                skills::search_web(&args, lib).await
+            } else {
                 let mut mem = memory.lock().unwrap();
                 skills::run(name, &args, lib, &mut mem)
             };
@@ -1397,9 +1431,12 @@ fn remember(mut msgs: Vec<Value>) -> Vec<Value> {
 
 /// `zentorrent --ask "<question>"`: one Flux MoE turn in the terminal, against the
 /// real local model and the real folder — but actions are only printed, never done.
-pub async fn ask(question: &str, lib: Library, cpu_only: bool, model: Option<String>) -> Result<(), String> {
+pub async fn ask(question: &str, mut lib: Library, cpu_only: bool, model: Option<String>) -> Result<(), String> {
     use std::io::Write;
     let settings: Settings = crate::db::load("flux-moe", Some(&settings_path())).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    if settings.no_web {
+        lib.web = None;
+    }
     let cpu_only = cpu_only || settings.cpu_only;
     // A Claude model (--model, or the tab's pick) answers from Anthropic: no local model is touched.
     let cloud = model.as_deref().or(settings.model.as_deref()).filter(|m| claude::is(m)).map(str::to_string);
@@ -1620,6 +1657,100 @@ mod tests {
         );
         assert!(dir.join("Playlists/Workout Mix.m3u8").is_file());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stand-in DuckDuckGo: answers `n` POSTs with `page`, and hands back what was asked.
+    fn fake_duckduckgo(page: String, n: usize) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/html/", l.local_addr().unwrap());
+        let h = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            for _ in 0..n {
+                let (mut s, _) = l.accept().unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut len = 0;
+                loop {
+                    let mut h = String::new();
+                    r.read_line(&mut h).unwrap();
+                    if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                    if h == "\r\n" {
+                        break;
+                    }
+                }
+                let mut body = vec![0; len];
+                r.read_exact(&mut body).unwrap();
+                asked.push(String::from_utf8(body).unwrap());
+                write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len()).unwrap();
+            }
+            asked
+        });
+        (url, h)
+    }
+
+    /// 2026-12-19, Viktor: "can you search duckduckgo for me for latest eminem album?" — qwen3
+    /// answered it could not search the internet. Now: told once that it can, it calls
+    /// search_web, the search goes out, and the results come back to it.
+    #[test]
+    fn i_cant_search_is_sent_back_and_the_search_runs() {
+        use super::web::tests::{page, result};
+        let html = page(&[
+            &result("", "https://en.wikipedia.org/wiki/Example_Album", "Example Album - Wikipedia",
+                "Example Album is the twelfth studio <b>album</b> by the artist, released on July 12, 2024."),
+            &result("", "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567", "a magnet", ""),
+        ]);
+        let (ddg, ddg_server) = fake_duckduckgo(html, 1);
+        *super::web::TEST_ENDPOINT.lock().unwrap() = Some(ddg);
+        let (base, server) = fake_ollama(vec![
+            vec![json!({"message": {"content": "I can't search the internet or services like DuckDuckGo. I only work with your local media."}, "done": true})],
+            vec![json!({"message": {"content": "", "tool_calls": [{"function": {"name": "search_web", "arguments": {"query": "Example latest album"}}}]}, "done": true})],
+            vec![json!({"message": {"content": "The latest is Example Album (July 2024), says en.wikipedia.org."}, "done": true})],
+        ]);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let events = Mutex::new(Vec::new());
+        let on = |e: Ev| events.lock().unwrap().push(e);
+        let memory = Mutex::new(Memory::default());
+        let lib = Library { web: Some(reqwest::Client::new()), ..library() };
+        let msgs = vec![json!({"role": "system", "content": skills::system(&lib, false)}), json!({"role": "user", "content": "can you search duckduckgo for me for latest eminem album?"})];
+        rt.block_on(agent(&base, "qwen3:4b", msgs, true, &lib, &memory, &on)).unwrap();
+        *super::web::TEST_ENDPOINT.lock().unwrap() = None;
+        let requests = server.join().unwrap();
+        let asked = ddg_server.join().unwrap();
+
+        assert_eq!(requests.len(), 3, "the refusal, the search after the reminder, the answer");
+        let offered: Vec<&str> = requests[0]["tools"].as_array().unwrap().iter().filter_map(|t| t["function"]["name"].as_str()).collect();
+        assert!(offered.contains(&"search_web"), "{offered:?}");
+        let prompt = requests[0]["messages"][0]["content"].as_str().unwrap();
+        assert!(prompt.contains("search_web") && prompt.contains("only DuckDuckGo"), "the prompt explains it, DuckDuckGo only");
+        let nudge = requests[1]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
+        assert!(nudge.contains("You CAN search the web"), "{nudge}");
+        assert_eq!(asked, vec!["q=Example+latest+album".to_string()], "only the search words go out");
+        let tool_msg = requests[2]["messages"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(tool_msg["role"], "tool");
+        let content = tool_msg["content"].as_str().unwrap();
+        assert!(content.contains("Example Album - Wikipedia") && content.contains("en.wikipedia.org"), "{content}");
+        assert!(!content.contains("magnet:"), "a magnet never reaches the model: {content}");
+        let evs = events.into_inner().unwrap();
+        assert!(evs.iter().any(|e| matches!(e, Ev::Tool(t) if t == "searched DuckDuckGo for “Example latest album” — 1 result")), "the user sees the search");
+    }
+
+    /// Web search off (the switch, a VPN that is wanted but down, MCP): the tool is not
+    /// offered, the prompt does not mention it, and "I can't search" is left alone.
+    #[test]
+    fn without_a_web_client_there_is_no_web_search() {
+        let (base, server) = fake_ollama(vec![vec![json!({"message": {"content": "I can't search the internet."}, "done": true})]]);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let memory = Mutex::new(Memory::default());
+        let lib = library();
+        let msgs = vec![json!({"role": "system", "content": skills::system(&lib, false)}), json!({"role": "user", "content": "search the web for X"})];
+        rt.block_on(agent(&base, "qwen3:4b", msgs, true, &lib, &memory, &|_| {})).unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1, "no reminder without the tool");
+        assert!(!requests[0]["tools"].to_string().contains("search_web"));
+        let prompt = requests[0]["messages"][0]["content"].as_str().unwrap();
+        assert!(!prompt.contains("search_web") && prompt.contains("nothing leaves it."), "{prompt}");
+        assert!(crate::mcp::tools().iter().all(|t| t["name"] != "search_web"), "MCP never offers it");
     }
 
     /// 2026-10-15: "mix playlist from torrents and start play" — three torrent_files listings,

@@ -125,7 +125,8 @@ const CONFIRM: &str = "shown to the user in ZenTorrent's Flux MoE tab — it hap
 
 impl Host for Relay {
     fn library(&self) -> Library {
-        self.lib.lock().unwrap().clone()
+        // Outside AIs get ZenTorrent's own tools, never its web search (they have their own).
+        Library { web: None, ..self.lib.lock().unwrap().clone() }
     }
     fn act(&self, a: Action) -> Result<String, String> {
         let m = match &a {

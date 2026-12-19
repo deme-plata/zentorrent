@@ -226,7 +226,7 @@ fn main() -> eframe::Result<()> {
             std::process::exit(2);
         };
         let folder = args.get(3).filter(|a| !a.starts_with("--")).map(PathBuf::from).unwrap_or_else(default_dir);
-        let lib = moe::skills::Library { folder, torrents: Vec::new(), feeds: history::History::load().entries };
+        let lib = moe::skills::Library { folder, torrents: Vec::new(), feeds: history::History::load().entries, web: Some(rss::http()) };
         let model = args.iter().position(|a| a == "--model").and_then(|i| args.get(i + 1)).cloned();
         if let Err(e) = rt.block_on(moe::ask(question, lib, args.iter().any(|a| a == "--cpu"), model)) {
             eprintln!("error: {e}");
@@ -2577,7 +2577,13 @@ impl App {
                 }
             })
             .collect();
-        moe::skills::Library { folder: self.folder.clone(), torrents, feeds: self.feed_hist.entries.clone() }
+        // Web search rides on the app's own client (the tunnel when the VPN is up). VPN wanted but
+        // down: no web search at all, as the kill switch holds for everything else.
+        let web = match &self.vpn {
+            vpn::Vpn::Failed(_) => None,
+            _ => Some(self.http.clone()),
+        };
+        moe::skills::Library { folder: self.folder.clone(), torrents, feeds: self.feed_hist.entries.clone(), web }
     }
 
     /// Carry out what Flux MoE asked for (downloads only after the user's OK in the tab).
