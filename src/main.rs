@@ -418,6 +418,35 @@ fn main() -> eframe::Result<()> {
         }
     };
 
+    // No hand-over, and yet another ZenTorrent has this data open: one that is still
+    // starting, or one that never got as far as its window. A second engine on the same
+    // downloads would fight it (2026-12-21: three ran at once, none with a window; each new
+    // start had waited for an answer, got none and carried on alone). Offer to end the one
+    // that holds the data; never start beside it.
+    let listener = match listener {
+        None if db::held_elsewhere() => {
+            let ended = match instance::running_pid() {
+                // Windows' start-up asks nothing: the next start by hand does.
+                _ if autostarted => false,
+                Some(pid) => crash::ask_to_end_frozen(pid),
+                None => {
+                    crash::already_running();
+                    false
+                }
+            };
+            if !ended {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(1500));
+            match instance::start(&open, !autostarted) {
+                instance::Start::Primary(l) => Some(l),
+                instance::Start::HandedOff => return Ok(()),
+                _ => None,
+            }
+        }
+        l => l,
+    };
+
     // This window owns the saved data. A ZenTorrent that was just closed may still hold it
     // for a moment: wait for it rather than start without your feeds, ratios and settings.
     db::claim(std::time::Duration::from_secs(10));
@@ -512,14 +541,20 @@ fn listener(port: u16) -> librqbit::ListenerOptions {
     }
 }
 
-/// A port in 20000–59999 picked from the data folder: the same on every start (so a
+/// A port in 20000–39999 picked from the data folder: the same on every start (so a
 /// router rule keeps working), different for two installs on one machine.
 fn listen_port() -> u16 {
-    let h = seed::data_dir()
-        .to_string_lossy()
-        .bytes()
-        .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
-    20_000 + (h % 40_000) as u16
+    listen_port_of(&seed::data_dir().to_string_lossy())
+}
+
+/// The torrent port for a data folder. It stays below the one-ZenTorrent port (`instance`:
+/// 40000 to 59999, from the same hash). Up to 0.10.31 this range went on to 59999, and for
+/// every second data folder the two were the same number: the engine then listened on the
+/// port a second start knocks on. Installs that had the clash listen 20000 lower now (a port
+/// forwarded by hand in the router has to follow; UPnP does it by itself); the others keep
+/// their port.
+fn listen_port_of(data_dir: &str) -> u16 {
+    20_000 + (instance::fnv(data_dir.as_bytes()) % 20_000) as u16
 }
 
 async fn cli(link: String, dir: PathBuf, vpn: &vpn::Vpn) -> anyhow::Result<()> {

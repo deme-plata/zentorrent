@@ -104,6 +104,29 @@ pub fn owned() -> bool {
     STORE.get().is_some_and(|s| s.is_some())
 }
 
+/// Whether another process has the store right now: a ZenTorrent that is running, or one that
+/// is still starting. Only looks (`claim` is what makes the store this process's), so a start
+/// can ask before it decides to start at all.
+pub fn held_elsewhere() -> bool {
+    !owned() && held(&crate::seed::data_dir())
+}
+
+fn held(dir: &Path) -> bool {
+    // No lock file yet: nobody has opened a store here.
+    let Ok(lock) = std::fs::OpenOptions::new().write(true).open(dir.join("db.lock")) else {
+        return false;
+    };
+    match lock.try_lock() {
+        Ok(()) => {
+            let _ = lock.unlock();
+            false
+        }
+        Err(std::fs::TryLockError::WouldBlock) => true,
+        // A file system without locks: `Store::open` cannot hold the store there either.
+        Err(std::fs::TryLockError::Error(_)) => false,
+    }
+}
+
 /// What was saved under `key` (importing the old JSON file `legacy` the first time).
 /// A process that does not own the store gets nothing.
 pub fn load(key: &str, legacy: Option<&Path>) -> Option<Vec<u8>> {
@@ -174,6 +197,19 @@ mod tests {
         assert_eq!(new.load("feeds", None).unwrap(), b"[1]", "with the data, not empty");
         closing.join().unwrap();
         drop(new);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_store_in_use_shows_as_held_without_being_taken() {
+        let d = dir("held");
+        assert!(!held(&d), "no store here yet");
+        let owner = Store::open(&d).unwrap();
+        assert!(held(&d) && held(&d), "held, and looking twice changes nothing");
+        drop(owner);
+        assert!(!held(&d), "free once the owner is gone");
+        let again = Store::open(&d).expect("looking left it free to take");
+        drop(again);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

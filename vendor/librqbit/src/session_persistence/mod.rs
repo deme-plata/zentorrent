@@ -36,6 +36,10 @@ impl SerializedTorrent {
     pub fn info_hash(&self) -> &Id20 {
         &self.info_hash
     }
+    /// ZenTorrent patch: whether the saved .torrent came with it (see the restore in session.rs).
+    pub fn has_torrent_bytes(&self) -> bool {
+        !self.torrent_bytes.is_empty()
+    }
     pub fn into_add_torrent(self) -> anyhow::Result<(AddTorrent<'static>, AddTorrentOptions)> {
         let add_torrent = if !self.torrent_bytes.is_empty() {
             AddTorrent::TorrentFileBytes(self.torrent_bytes)

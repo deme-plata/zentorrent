@@ -188,6 +188,27 @@ pub fn no_window(err: &str) {
     }
 }
 
+/// A new start found another ZenTorrent holding the saved data without answering, and cannot
+/// tell which process it is (an older version leaves no note of it): say so, rather than
+/// start a second engine on the same downloads.
+pub fn already_running() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK};
+        let w = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+        let text = w("ZenTorrent is already running, but it is not answering.\n\n\
+                      End it in Task Manager (look for ZenTorrent under Details), then start ZenTorrent again.\n\n\
+                      (Your downloads, feeds and settings are kept.)");
+        let title = w("ZenTorrent is not responding");
+        // SAFETY: NUL-terminated UTF-16 strings.
+        unsafe {
+            MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING);
+        }
+    }
+    #[cfg(not(windows))]
+    eprintln!("ZenTorrent is already running here but is not answering. End it (pkill zentorrent) and start again.");
+}
+
 /// A new start found the running ZenTorrent (`pid`) frozen: ask whether to end it.
 /// True when it was ended (this start then carries on).
 pub fn ask_to_end_frozen(pid: u32) -> bool {

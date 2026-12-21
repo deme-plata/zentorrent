@@ -34,14 +34,18 @@ pub struct Request {
 }
 
 /// FNV-1a: the port must be the same for every ZenTorrent version (std's hasher is not).
-fn fnv(bytes: &[u8]) -> u64 {
+pub(crate) fn fnv(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
 }
 
+/// The one-ZenTorrent port for a data folder: 40000 to 59999. The torrent port comes from the
+/// same hash and stays below 40000 (`listen_port_of` in main.rs), so the two never meet.
+fn port_of(data_dir: &str) -> u16 {
+    40_000 + (fnv(data_dir.as_bytes()) % 20_000) as u16
+}
+
 fn addr() -> SocketAddr {
-    let dir = crate::seed::data_dir();
-    let port = 40_000 + (fnv(dir.to_string_lossy().as_bytes()) % 20_000) as u16;
-    SocketAddr::from((Ipv4Addr::LOCALHOST, port))
+    SocketAddr::from((Ipv4Addr::LOCALHOST, port_of(&crate::seed::data_dir().to_string_lossy())))
 }
 
 fn key_path() -> PathBuf {
@@ -68,6 +72,46 @@ fn key() -> String {
     k
 }
 
+fn pid_path() -> PathBuf {
+    crate::seed::data_dir().join("instance.pid")
+}
+
+/// The process that last became the running ZenTorrent for this data folder, if that process
+/// is still there and still a ZenTorrent (Windows gives the ids of ended processes to new
+/// ones). For a start that finds the data in use but gets no answer: the one to offer to end.
+pub fn running_pid() -> Option<u32> {
+    let pid: u32 = std::fs::read_to_string(pid_path()).ok()?.trim().parse().ok()?;
+    (pid != std::process::id() && is_zentorrent(pid)).then_some(pid)
+}
+
+fn image_is_zentorrent(path: &str) -> bool {
+    std::path::Path::new(path).file_name().is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains("zentorrent"))
+}
+
+#[cfg(windows)]
+fn is_zentorrent(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
+    let mut name = [0u16; 1024];
+    let mut len = name.len() as u32;
+    // SAFETY: a process handle we opened and close; the buffer is ours and `len` is its size.
+    let ok = unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let ok = QueryFullProcessImageNameW(h, 0, name.as_mut_ptr(), &mut len) != 0;
+        CloseHandle(h);
+        ok
+    };
+    ok && image_is_zentorrent(&String::from_utf16_lossy(&name[..len as usize]))
+}
+
+#[cfg(not(windows))]
+fn is_zentorrent(pid: u32) -> bool {
+    std::fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|p| image_is_zentorrent(&p.to_string_lossy()))
+}
+
 /// The .torrent files and magnet links on the command line (as Windows passes a
 /// double-clicked file), files made absolute for the running ZenTorrent.
 pub fn to_open(args: &[String]) -> Vec<String> {
@@ -90,6 +134,8 @@ pub fn start(open: &[String], show: bool) -> Start {
     let addr = addr();
     if let Ok(l) = TcpListener::bind(addr) {
         key();
+        // For a later start that gets no answer from this one (see `running_pid`).
+        let _ = std::fs::write(pid_path(), std::process::id().to_string());
         return Start::Primary(l);
     }
     // The port is taken: the running ZenTorrent (perhaps still starting), else something else.
@@ -200,5 +246,32 @@ mod tests {
     fn the_port_is_the_same_for_every_version() {
         assert_eq!(fnv(b""), 0xcbf2_9ce4_8422_2325);
         assert_eq!(fnv(b"a"), 0xaf63_dc4c_8601_ec8c);
+    }
+
+    #[test]
+    fn the_torrent_port_is_never_the_one_zentorrent_port() {
+        // Up to 0.10.31 the torrent port was 20000 + hash % 40000, which for every second
+        // data folder is this module's port, 40000 + hash % 20000.
+        let mut clashed = 0;
+        for i in 0..2000 {
+            let dir = format!("C:\\Users\\user{i}\\AppData\\Roaming\\zentorrent");
+            let (own, torrents) = (port_of(&dir), crate::listen_port_of(&dir));
+            let before = 20_000 + (fnv(dir.as_bytes()) % 40_000) as u16;
+            assert!((40_000..60_000).contains(&own) && (20_000..40_000).contains(&torrents), "{dir}: {own} {torrents}");
+            if before == own {
+                clashed += 1;
+            } else {
+                assert_eq!(torrents, before, "an install whose ports were apart keeps its torrent port");
+            }
+        }
+        assert!(clashed > 500, "the old clash is in this sample ({clashed} of 2000)");
+    }
+
+    #[test]
+    fn only_a_zentorrent_counts_as_the_running_one() {
+        assert!(image_is_zentorrent("zentorrent-0.10.31-windows-x64.exe"));
+        assert!(image_is_zentorrent(&std::env::temp_dir().join("ZenTorrent").to_string_lossy()));
+        assert!(!image_is_zentorrent(&std::env::temp_dir().join("zentorrent").join("explorer.exe").to_string_lossy()), "its folder does not count");
+        assert!(!is_zentorrent(0), "no such process");
     }
 }

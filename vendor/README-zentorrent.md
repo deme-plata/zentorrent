@@ -68,3 +68,20 @@ ZenTorrent 0.10.31 turns on reqwest's `http2` feature for Flux MoE's web search 
 answers HTTP/1.1 with a robot check), and Cargo turns a feature on for every user of the same
 crate, so without this line trackers reached over HTTPS would start getting HTTP/2. With it they
 see exactly what they saw before. Search "ZenTorrent patch".
+
+Eighth (2026-12-21), in `librqbit/src/session_persistence/json.rs` (`update_db`): a torrent's
+`.torrent` copy is written beside its place, flushed and renamed in (complete or not there); one
+that is already saved is left alone; and when it cannot be saved the torrent is not put on the
+list (the add fails with the reason). Upstream truncated and rewrote every stored `.torrent` at
+every start (each restored torrent is stored again), only warned when that failed, and listed
+the torrent anyway. Found on a system drive with 0.3 GB free: `session.json` named a torrent
+whose `.torrent` was not there. Search "ZenTorrent patch".
+
+Ninth (2026-12-21), in `librqbit/src/session.rs` (the restore in `Session::new_with_opts`) and
+`session_persistence/mod.rs` (`SerializedTorrent::has_torrent_bytes`): a stored torrent without
+its `.torrent` file is skipped with a warning. Upstream re-adds it as a magnet inside
+`new_with_opts`, which returns only when every restored add has finished; for a private torrent
+no peer hands out the metadata, so the session never started. ZenTorrent calls `new_with_opts`
+before its window exists: 0.10.31 did not open for two days (three hidden processes, nothing in
+crash.log). `src/repair.rs` (`lost_torrents`) now puts the file back or takes the entry off the
+list before the engine starts; this is the backstop. Search "ZenTorrent patch".

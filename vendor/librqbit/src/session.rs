@@ -887,12 +887,22 @@ impl Session {
                             match st {
                                 Some(st) => {
                                     let (id, st) = st?;
-                                    let span = add_torrent_span(st.info_hash());
-                                    let (add_torrent, mut opts) = st.into_add_torrent()?;
-                                    opts.preferred_id = Some(id);
-                                    let fut = session.add_torrent(add_torrent, Some(opts));
-                                    let fut = fut.instrument(span);
-                                    futs.push(fut);
+                                    // ZenTorrent patch: a stored torrent whose .torrent file is gone
+                                    // is not restored. Upstream turns it into a magnet here, and the
+                                    // session only starts once every one of these adds has finished:
+                                    // no peer hands out a private torrent's metadata, so one such
+                                    // entry kept the session (and ZenTorrent's window) from ever
+                                    // starting. ZenTorrent repairs the list first (src/repair.rs).
+                                    if st.has_torrent_bytes() {
+                                        let span = add_torrent_span(st.info_hash());
+                                        let (add_torrent, mut opts) = st.into_add_torrent()?;
+                                        opts.preferred_id = Some(id);
+                                        let fut = session.add_torrent(add_torrent, Some(opts));
+                                        let fut = fut.instrument(span);
+                                        futs.push(fut);
+                                    } else {
+                                        warn!(?id, info_hash=?st.info_hash(), "stored torrent has no .torrent file, not restoring it");
+                                    }
                                 },
                                 None => added_all = true
                             };

@@ -25,7 +25,17 @@ pub fn open(rt: &tokio::runtime::Runtime, folder: &Path) -> Opened {
     // A torrent list damaged by an older version (empty session.json) is rebuilt
     // from the saved .torrent files instead of stopping the engine.
     let saves: Vec<PathBuf> = std::iter::once(folder.to_path_buf()).chain(dirs::download_dir()).collect();
-    let notes: Vec<String> = ["session", "session-vpn"].iter().filter_map(|s| repair::session(&seed::data_dir().join(s), &saves)).collect();
+    // And a list that names a torrent whose saved .torrent file is gone would keep the
+    // engine (and with it the window) from ever starting: the file is put back, or the
+    // entry dropped.
+    let notes: Vec<String> = ["session", "session-vpn"]
+        .iter()
+        .flat_map(|s| {
+            let dir = seed::data_dir().join(s);
+            [repair::session(&dir, &saves), repair::lost_torrents(&dir, &saves)]
+        })
+        .flatten()
+        .collect();
 
     // The VPN comes first: when it is on, the engine may start only once the
     // tunnel is up (kill switch), and with every non-tunnel path switched off.

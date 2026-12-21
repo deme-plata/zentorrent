@@ -167,21 +167,36 @@ impl JsonSessionPersistenceStore {
 
         if write_torrent_file && !torrent_bytes.is_empty() {
             let torrent_bytes_file = self.torrent_bytes_filename(&torrent.info_hash());
-            match tokio::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&torrent_bytes_file)
+            // ZenTorrent patch: every start stores each torrent again; a .torrent that is
+            // already saved is left alone (upstream truncated and rewrote it, so a full disk
+            // at start-up emptied the good copy). A new one is written beside its place,
+            // flushed and renamed in: complete or not there. And a torrent whose .torrent
+            // cannot be saved is not put on the list: the next start would have to ask its
+            // peers for the metadata again before the session comes up (see session.rs).
+            let have = tokio::fs::metadata(&torrent_bytes_file)
                 .await
-            {
-                Ok(mut f) => {
-                    // ZenTorrent patch: flush, so the .torrent is complete even if we exit next.
-                    if let Err(e) = async { f.write_all(&torrent_bytes).await?; f.flush().await?; f.sync_all().await }.await {
-                        warn!(error=?e, file=?torrent_bytes_file, "error writing torrent bytes")
-                    }
+                .is_ok_and(|m| m.len() == torrent_bytes.len() as u64);
+            if !have {
+                let tmp_file = self
+                    .output_folder
+                    .join(format!("{:?}.torrent.tmp", torrent.info_hash()));
+                let saved = async {
+                    let mut f = tokio::fs::OpenOptions::new()
+                        .create(true)
+                        .write(true)
+                        .truncate(true)
+                        .open(&tmp_file)
+                        .await?;
+                    f.write_all(&torrent_bytes).await?;
+                    f.flush().await?;
+                    f.sync_all().await?;
+                    drop(f);
+                    tokio::fs::rename(&tmp_file, &torrent_bytes_file).await
                 }
-                Err(e) => {
-                    warn!(error=?e, file=?torrent_bytes_file, "error opening torrent bytes file")
+                .await;
+                if let Err(e) = saved {
+                    let _ = tokio::fs::remove_file(&tmp_file).await;
+                    return Err(e).with_context(|| format!("error saving {torrent_bytes_file:?}"));
                 }
             }
         }
