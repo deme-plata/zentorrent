@@ -813,9 +813,9 @@ struct App {
     mcp_lib: Arc<Mutex<moe::skills::Library>>,
     mcp_asks: Arc<Mutex<Vec<mcp::Ask>>>,
     mcp_lib_at: Instant,
-    /// Disk guard (see diskguard.rs): when it last looked, the free space it saw, and the
-    /// downloads it paused (info-hashes) so it resumes exactly those.
-    disk_at: Instant,
+    /// Disk guard (see diskguard.rs): when it last looked (None: not yet), the free space it
+    /// saw, and the downloads it paused (info-hashes) so it resumes exactly those.
+    disk_at: Option<Instant>,
     disk_free: Option<f64>,
     space_paused: Vec<String>,
     /// "Continue anyway" was pressed: downloads stop only at `diskguard::FLOOR_GB`
@@ -926,7 +926,7 @@ impl App {
             mcp_lib: Default::default(),
             mcp_asks: Default::default(),
             mcp_lib_at: Instant::now(),
-            disk_at: Instant::now() - Duration::from_secs(60),
+            disk_at: None,
             disk_free: None,
             space_paused: Vec::new(),
             space_anyway: false,
@@ -1737,10 +1737,10 @@ impl App {
     /// Every 10 s: the disk guard (diskguard.rs). Pauses running downloads when the drive
     /// they go to is nearly full, resumes exactly those when there is room again.
     fn guard_disk(&mut self) {
-        if self.disk_at.elapsed() < Duration::from_secs(10) {
+        if self.disk_at.is_some_and(|t| t.elapsed() < Duration::from_secs(10)) {
             return;
         }
-        self.disk_at = Instant::now();
+        self.disk_at = Some(Instant::now());
         self.disk_free = moe::ollama::free_disk_gb(&self.folder);
         // Room again: the normal guard is back for the next time the drive fills up.
         if self.disk_free.is_some_and(|f| f >= diskguard::OK_GB) {

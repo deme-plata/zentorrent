@@ -53,4 +53,34 @@ mod tests {
         assert_eq!(step(Some(0.29), false, true), Step::Pause, "never down to 0 bytes");
         assert_eq!(step(Some(4.0), true, true), Step::Resume);
     }
+
+    /// `App::disk_at` began as "a minute before now", so the first look came at once. On
+    /// Windows an `Instant` counts from when the PC started: in its first minute there is
+    /// no such moment, and the subtraction panicked ("overflow when subtracting duration
+    /// from instant"). That ended every start with Windows that came so early, 0.10.1 to
+    /// 0.10.31 (Viktor's PC, 27 Nov to 27 Dec 2026: 11 crashes, each 41-58 s after it
+    /// started). Linux never panics there, so here only reading the source catches it.
+    /// "Not yet" is `Option<Instant>`; "how long ago" is `.elapsed()`.
+    #[test]
+    fn no_moment_before_now_is_asked_of_the_clock() {
+        let needle = ["Instant::now()", "-"].join(" ");
+        let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        let mut found = Vec::new();
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    dirs.push(p);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    let src = std::fs::read_to_string(&p).unwrap();
+                    for (i, l) in src.lines().enumerate() {
+                        if l.split("//").next().unwrap().contains(&needle) {
+                            found.push(format!("{}:{}", p.display(), i + 1));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(found.is_empty(), "panics on Windows in the first minute after it starts: {found:?}");
+    }
 }
